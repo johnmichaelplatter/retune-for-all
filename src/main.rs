@@ -1,4 +1,5 @@
 mod midi;
+mod sweetener;
 mod tuning;
 mod ui;
 
@@ -21,21 +22,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let state = Arc::new(Mutex::new(MidiState {
-        out_conn: None,
-        note_to_channel: [None; 128], 
-        channel_busy: vec![false; 16], 
-        channel_enabled: [true; 16], 
-        last_allocated: 0, 
-        tuning: [0.0; 128], 
-        pitch_bend_range: 12, 
-        synth_pitch_center: 440.0, 
-        synth_ref_note: 69, 
-        input_pitch_bend: 8192, 
-        is_mpe: false, 
-        input_flash: 0,
-        output_flash: [0; 16],
-    }));
+    let state = Arc::new(Mutex::new(MidiState::default()));
     update_tuning(state.clone(), "1");
 
     // --- PRE-CONFIGURE THE NOTEPAD TEXTAREAS ---

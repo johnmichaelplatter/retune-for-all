@@ -16,10 +16,11 @@ use ratatui::{
 use ratatui_textarea::TextArea;
 use tui_menu::{Menu, MenuItem, MenuState, MenuEvent};
 
-use crate::midi::{MidiState, send_mpe_configuration};
+use crate::midi::{MidiState, rebend_active_voices, recompute_sweetening, send_mpe_configuration};
+use crate::sweetener::{CenteringMethod, EdostepInputMode, SweetenScaling, SweetenerConfig};
 use crate::tuning::{
-    prompt_input, apply_grid_tuning, update_tuning, 
-    apply_equal_division, Preset, PresetsConfig
+    Preset, PresetSweetened41, PresetsConfig, apply_equal_division, apply_grid_tuning,
+    apply_sweetened_41_tuning, prompt_input, update_tuning,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +35,8 @@ pub enum Focus {
     Divisions, Interval,
     GridModeToggle, GridEdo, GridRefMidi, GridRefPitch, GridHoriz, GridCapo, GridOctave,
     GridUnequalToggle, GridUnequal(usize), GridOpen(usize),
+    SweetenToggle, SweetenStrength, SweetenCentering, SweetenScaling,
+    SweetenMeantone, SweetenInputMode, SweetenLookbackMs,
     CommandInput, Notepad,
 }
 
@@ -81,6 +84,18 @@ pub struct UiState {
     pub presets: PresetsConfig,
     pub pending_action: Option<char>, 
     pub active_tuning_mode: String,
+
+    pub sweeten_strength: u8,
+    pub sweeten_centering: CenteringMethod,
+    pub sweeten_scaling: SweetenScaling,
+    pub sweeten_meantone: bool,
+    pub sweeten_input_mode: EdostepInputMode,
+    pub sweeten_lookback_input: String,
+    pub is_editing_sweeten_lookback: bool,
+    pub clear_sweeten_lookback: bool,
+    pub sweeten_odd_limit: u8,
+    pub sweeten_ref_midi: u8,
+    pub sweeten_ref_hz: f32,
 }
 
 impl Default for UiState {
@@ -140,11 +155,53 @@ impl Default for UiState {
             presets: crate::tuning::load_presets_from_file(),
             pending_action: None,
             active_tuning_mode: "equal_division".to_string(),
+
+            sweeten_strength: 100,
+            sweeten_centering: CenteringMethod::MinMax,
+            sweeten_scaling: SweetenScaling::Clamp,
+            sweeten_meantone: true,
+            sweeten_input_mode: EdostepInputMode::Linear41,
+            sweeten_lookback_input: "100".to_string(),
+            is_editing_sweeten_lookback: false,
+            clear_sweeten_lookback: false,
+            sweeten_odd_limit: 21,
+            sweeten_ref_midi: 69,
+            sweeten_ref_hz: 440.0,
         }
     }
 }
 
 impl UiState {
+    pub fn build_sweetener_config(&self) -> SweetenerConfig {
+        SweetenerConfig {
+            strength: (self.sweeten_strength.min(100) as f32) / 100.0,
+            centering: self.sweeten_centering,
+            scaling: self.sweeten_scaling,
+            temper_meantone: self.sweeten_meantone,
+            odd_limit: self.sweeten_odd_limit,
+            lookback_ms: self.sweeten_lookback_input.parse::<u64>().unwrap_or(100),
+            input_mode: self.sweeten_input_mode,
+            ref_midi: self.sweeten_ref_midi,
+            ref_hz: self.sweeten_ref_hz,
+        }
+    }
+
+    fn apply_sweetener_change(&mut self, state_mutex: Arc<Mutex<MidiState>>, reset_mapping: bool) {
+        let cfg = self.build_sweetener_config();
+        if self.active_tuning_mode == "sweetened_41" && !reset_mapping {
+            let mut s = state_mutex.lock().unwrap();
+            s.sweetener_config = cfg;
+            recompute_sweetening(&mut s);
+            rebend_active_voices(&mut s);
+            return;
+        }
+        self.active_tuning_mode = "sweetened_41".to_string();
+        match apply_sweetened_41_tuning(state_mutex, cfg) {
+            Ok(msg) => self.logs.push(msg),
+            Err(e) => self.logs.push(format!("Sweetened 41-EDO Error: {}", e)),
+        }
+    }
+
     pub fn load_preset(&mut self, state_mutex: Arc<Mutex<MidiState>>, preset_key: &str) -> Option<UiAction> {
         if let Some(preset) = self.presets.get(preset_key).cloned() {
             self.pb_input = preset.pb_range.to_string();
@@ -165,21 +222,33 @@ impl UiState {
             
             self.scl_textarea = TextArea::new(preset.file.scl.lines().map(|s| s.to_string()).collect());
             self.kbm_textarea = TextArea::new(preset.file.kbm.lines().map(|s| s.to_string()).collect());
+
+            if let Some(ref s41) = preset.sweetened_41 {
+                self.sweeten_strength = (s41.strength.clamp(0.0, 1.0) * 100.0).round() as u8;
+                self.sweeten_centering = s41.centering;
+                self.sweeten_scaling = s41.scaling;
+                self.sweeten_meantone = s41.temper_meantone;
+                self.sweeten_input_mode = s41.input_mode;
+                self.sweeten_lookback_input = s41.lookback_ms.to_string();
+                self.sweeten_odd_limit = s41.odd_limit;
+                self.sweeten_ref_midi = s41.ref_midi;
+                self.sweeten_ref_hz = s41.ref_hz;
+            }
             
             let mut in_changed = false;
             let mut out_changed = false;
 
-            if let Some(idx) = self.in_ports.iter().position(|p| p.contains(&preset.input_device)) { 
-                if self.selected_in != idx {
-                    self.selected_in = idx; 
-                    in_changed = true;
-                }
+            if let Some(idx) = self.in_ports.iter().position(|p| p.contains(&preset.input_device))
+                && self.selected_in != idx
+            {
+                self.selected_in = idx;
+                in_changed = true;
             }
-            if let Some(idx) = self.out_ports.iter().position(|p| p.contains(&preset.output_device)) { 
-                if self.selected_out != idx {
-                    self.selected_out = idx; 
-                    out_changed = true;
-                }
+            if let Some(idx) = self.out_ports.iter().position(|p| p.contains(&preset.output_device))
+                && self.selected_out != idx
+            {
+                self.selected_out = idx;
+                out_changed = true;
             }
 
             let mut s = state_mutex.lock().unwrap();
@@ -196,6 +265,7 @@ impl UiState {
                     let _ = apply_grid_tuning(state_mutex.clone(), self.grid_is_ji, self.grid_unequal_toggle, &self.grid_edo, &self.grid_ref_midi, &self.grid_ref_pitch, &self.grid_open, &horiz, &self.grid_capo, &self.grid_octave);
                 }
                 "file" => { let _ = crate::tuning::sync_notepad_tuning(state_mutex.clone(), self.scl_textarea.lines(), self.kbm_textarea.lines()); }
+                "sweetened_41" => { let _ = apply_sweetened_41_tuning(state_mutex.clone(), self.build_sweetener_config()); }
                 _ => {}
             }
             self.logs.push(format!("Loaded {}", preset_key));
@@ -228,7 +298,8 @@ impl UiState {
                 capo: self.grid_capo.clone(), octave: self.grid_octave.clone(), unequal_frets_on: self.grid_unequal_toggle,
                 unequal_frets: self.grid_unequal.to_vec(), open_strings: self.grid_open.to_vec(),
             },
-            file: crate::tuning::PresetFile { scl: self.scl_textarea.lines().join("\n"), kbm: self.kbm_textarea.lines().join("\n") }
+            file: crate::tuning::PresetFile { scl: self.scl_textarea.lines().join("\n"), kbm: self.kbm_textarea.lines().join("\n") },
+            sweetened_41: Some(PresetSweetened41::from(self.build_sweetener_config())),
         };
         
         self.presets.insert(preset_key.to_string(), new_preset);
@@ -279,6 +350,12 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::GridOpen(3) => Focus::GridUnequalToggle,
             Focus::GridOpen(4) if ui_state.grid_unequal_toggle => if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo },
             Focus::GridOpen(i) if i > 3 => Focus::GridUnequalToggle,
+            Focus::SweetenToggle => Focus::SweetenStrength,
+            Focus::SweetenStrength => Focus::SweetenCentering,
+            Focus::SweetenCentering => Focus::SweetenScaling,
+            Focus::SweetenScaling | Focus::SweetenLookbackMs => Focus::Notepad,
+            Focus::SweetenMeantone => Focus::SweetenInputMode,
+            Focus::SweetenInputMode => Focus::SweetenLookbackMs,
             _ => current,
         },
         "Left" => match current {
@@ -299,6 +376,11 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::GridUnequal(0) => Focus::GridUnequalToggle,
             Focus::GridUnequal(i) if i > 0 => Focus::GridUnequal(i - 1),
             Focus::GridUnequalToggle => Focus::GridOpen(3),
+            Focus::SweetenStrength => Focus::SweetenToggle,
+            Focus::SweetenCentering => Focus::SweetenStrength,
+            Focus::SweetenScaling => Focus::SweetenCentering,
+            Focus::SweetenInputMode => Focus::SweetenMeantone,
+            Focus::SweetenLookbackMs => Focus::SweetenInputMode,
             _ => current,
         },
         "Up" => match current {
@@ -310,7 +392,13 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::GridCapo => if ui_state.grid_unequal_toggle {Focus::GridOpen(1)} else {Focus::GridRefMidi},
             Focus::GridOctave => Focus::GridRefPitch,
             Focus::Channel(_) => Focus::Input,
-            Focus::CommandInput => Focus::GridOpen(7),
+            Focus::CommandInput => Focus::SweetenMeantone,
+            Focus::SweetenMeantone => Focus::SweetenToggle,
+            Focus::SweetenInputMode => Focus::SweetenStrength,
+            Focus::SweetenLookbackMs => Focus::SweetenCentering,
+            Focus::SweetenToggle | Focus::SweetenStrength | Focus::SweetenCentering | Focus::SweetenScaling => {
+                if ui_state.grid_unequal_toggle { Focus::GridUnequal(0) } else { Focus::GridOpen(7) }
+            }
             Focus::GridOpen(i) if i > 0 => Focus::GridOpen(i - 1),
             Focus::GridOpen(0) => Focus::Divisions,
             Focus::GridUnequal(_) => Focus::GridUnequalToggle,
@@ -324,7 +412,7 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::GridModeToggle => if ui_state.grid_unequal_toggle {Focus::GridUnequalToggle} else {Focus::GridHoriz},
             Focus::GridEdo => if ui_state.grid_unequal_toggle {Focus::GridUnequalToggle} else {Focus::GridHoriz},
             Focus::GridOpen(i) if i < 7 => Focus::GridOpen(i + 1),
-            Focus::GridOpen(7) => Focus::CommandInput,
+            Focus::GridOpen(7) => Focus::SweetenToggle,
             Focus::GridHoriz => Focus::GridUnequalToggle,
             Focus::GridCapo => Focus::GridUnequalToggle,
             Focus::GridOctave => Focus::GridUnequalToggle,
@@ -332,8 +420,12 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::Interval => Focus::GridRefMidi,
             Focus::GridRefMidi => Focus::GridCapo,
             Focus::GridRefPitch => Focus::GridOctave,
-            Focus::GridUnequalToggle => if ui_state.grid_unequal_toggle {Focus::GridUnequal(0)} else {Focus::CommandInput},
-            Focus::GridUnequal(_) => Focus::CommandInput,
+            Focus::GridUnequalToggle => if ui_state.grid_unequal_toggle {Focus::GridUnequal(0)} else {Focus::SweetenToggle},
+            Focus::GridUnequal(_) => Focus::SweetenToggle,
+            Focus::SweetenToggle => Focus::SweetenMeantone,
+            Focus::SweetenStrength => Focus::SweetenInputMode,
+            Focus::SweetenCentering | Focus::SweetenScaling => Focus::SweetenLookbackMs,
+            Focus::SweetenMeantone | Focus::SweetenInputMode | Focus::SweetenLookbackMs => Focus::CommandInput,
             _ => current,
         },
         _ => current,
@@ -469,6 +561,87 @@ fn render_grid_panel(f: &mut Frame, ui_state: &UiState, area: Rect) {
     f.render_widget(Paragraph::new(vec![Line::from(g_row1), Line::from(g_row2), Line::raw(""), Line::from(g_row3), Line::from(g_row4)]), grid_splits[1]);
 }
 
+fn render_sweetener_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiState, area: Rect) {
+    let is_active = midi_state.sweetener_enabled;
+    let border_color = if is_active { Color::Cyan } else { Color::Green };
+    let title = if is_active {
+        " Sweetened 41-EDO (Active) "
+    } else {
+        " Sweetened 41-EDO "
+    };
+
+    let focus_style = |target: Focus| {
+        if ui_state.focus == target {
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        }
+    };
+
+    let toggle_str = if is_active { "[ON ]" } else { "[OFF]" };
+    let strength_str = format!("[{:>3}%]", ui_state.sweeten_strength);
+    let center_str = match ui_state.sweeten_centering {
+        CenteringMethod::MinMax => "[MinMax ]",
+        CenteringMethod::ZeroSum => "[ZeroSum]",
+    };
+    let scale_str = match ui_state.sweeten_scaling {
+        SweetenScaling::Clamp => "[Clamp ]",
+        SweetenScaling::Linear => "[Linear]",
+    };
+    let meantone_str = if ui_state.sweeten_meantone { "[On ]" } else { "[Off]" };
+    let input_str = match ui_state.sweeten_input_mode {
+        EdostepInputMode::Linear41 => "[Linear41]",
+        EdostepInputMode::QuantizeCurrentTuning => "[Quantize]",
+        EdostepInputMode::KiteGuitar => "[KiteGtr ]",
+        EdostepInputMode::QuarterFifth => "[QtrFifth]",
+    };
+    let lookback_str = if ui_state.is_editing_sweeten_lookback {
+        format!("<{}_>", ui_state.sweeten_lookback_input)
+    } else {
+        format!("[{}]", ui_state.sweeten_lookback_input)
+    };
+
+    let mut row1 = vec![];
+    row1.extend(render_labeled("SWeeten: ", 1));
+    row1.push(Span::styled(toggle_str, focus_style(Focus::SweetenToggle)));
+    row1.push(Span::raw("  Strength: "));
+    row1.push(Span::styled(strength_str, focus_style(Focus::SweetenStrength)));
+    row1.push(Span::raw("  Center: "));
+    row1.push(Span::styled(center_str, focus_style(Focus::SweetenCentering)));
+    row1.push(Span::raw("  Scale: "));
+    row1.push(Span::styled(scale_str, focus_style(Focus::SweetenScaling)));
+
+    let row2 = vec![
+        Span::raw("Meantone: "),
+        Span::styled(meantone_str, focus_style(Focus::SweetenMeantone)),
+        Span::raw("  Input: "),
+        Span::styled(input_str, focus_style(Focus::SweetenInputMode)),
+        Span::raw("  Lookback: "),
+        Span::styled(lookback_str, focus_style(Focus::SweetenLookbackMs)),
+        Span::raw("ms"),
+    ];
+
+    let status_style = if is_active {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let row3 = vec![
+        Span::raw("Status: "),
+        Span::styled(&midi_state.last_sweeten_summary, status_style),
+    ];
+
+    f.render_widget(
+        Paragraph::new(vec![Line::from(row1), Line::from(row2), Line::from(row3)]).block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border_color)),
+        ),
+        area,
+    );
+}
+
 fn render_file_panel(f: &mut Frame, ui_state: &UiState, area: Rect) {
     let file_border_color = if ui_state.focus == Focus::Notepad { if ui_state.is_typing_in_notepad { Color::White } else { Color::Yellow }} else { Color::Green };
     let file_block = Block::default().title(" File ").borders(Borders::ALL).border_style(Style::default().fg(file_border_color));
@@ -532,7 +705,7 @@ pub fn run_tui(
                 .constraints([
                     Constraint::Length(7),
                     Constraint::Length(3),
-                    Constraint::Min(16),
+                    Constraint::Min(18),
                     Constraint::Length(5),
                     Constraint::Length(3)
                 ].as_ref())
@@ -550,7 +723,8 @@ pub fn run_tui(
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(3),
-                    Constraint::Min(12),
+                    Constraint::Min(10),
+                    Constraint::Length(5),
                 ].as_ref())
                 .split(middle_chunks[0]);
 
@@ -560,6 +734,7 @@ pub fn run_tui(
             render_presets_panel(f, ui_state, main_chunks[1]);
             render_equal_division_panel(f, ui_state, left_chunks[0]);
             render_grid_panel(f, ui_state, left_chunks[1]);
+            render_sweetener_panel(f, ui_state, &midi_state, left_chunks[2]);
             render_file_panel(f, ui_state, middle_chunks[1]);
             render_logs_panel(f, ui_state, main_chunks[3]);
             render_command_panel(f, ui_state, main_chunks[4]);
@@ -584,9 +759,10 @@ pub fn run_tui(
             }
         })?;
         if event::poll(Duration::from_millis(30))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    if let KeyCode::Char(c) = key.code {
+            if let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                if let KeyCode::Char(c) = key.code {
                         if let Some(action) = ui_state.pending_action {
                             if c.is_ascii_digit() && c != '0' {
                                 let preset_key = format!("preset{}", c);
@@ -604,7 +780,14 @@ pub fn run_tui(
                             continue;
                         }
 
-                        if !ui_state.is_editing_grid && !ui_state.is_editing_divisions && !ui_state.is_editing_interval && !ui_state.is_menu_active && !ui_state.is_editing_pb && !ui_state.is_typing_in_notepad {
+                        if !ui_state.is_editing_grid
+                            && !ui_state.is_editing_divisions
+                            && !ui_state.is_editing_interval
+                            && !ui_state.is_editing_sweeten_lookback
+                            && !ui_state.is_menu_active
+                            && !ui_state.is_editing_pb
+                            && !ui_state.is_typing_in_notepad
+                        {
                             match c {
                                 'P' => { ui_state.pending_action = Some('P'); ui_state.logs.push("Press 1-9 to LOAD, or any other key to cancel.".to_string()); continue; }
                                 'S' => { ui_state.pending_action = Some('S'); ui_state.logs.push("Press 1-9 to SAVE, or any other key to cancel.".to_string()); continue; }
@@ -679,6 +862,7 @@ pub fn run_tui(
                                 'v' => Some(Focus::GridOctave),
                                 'u' => Some(Focus::GridUnequalToggle),
                                 's' => Some(Focus::GridOpen(0)),
+                                'w' => Some(Focus::SweetenToggle),
                                 'f' => Some(Focus::Notepad), 
                                 'q' if ui_state.focus != Focus::CommandInput => Some(Focus::CommandInput), 
                                 _ => None,
@@ -726,15 +910,42 @@ pub fn run_tui(
                             _ => {}
                         }
 
-                        for MenuEvent::Selected(action) in ui_state.menu_state.drain_events() {
+                        if let Some(MenuEvent::Selected(action)) = ui_state.menu_state.drain_events().next() {
                             ui_state.is_menu_active = false;
-                            ui_state.menu_state.reset();                                
-                                match action {
-                                    MenuAction::SelectInput(idx) => return Ok(UiAction::ChangeInput(idx)),
-                                    MenuAction::SelectOutput(idx) => return Ok(UiAction::ChangeOutput(idx)),
-                                }
+                            ui_state.menu_state.reset();
+                            match action {
+                                MenuAction::SelectInput(idx) => return Ok(UiAction::ChangeInput(idx)),
+                                MenuAction::SelectOutput(idx) => return Ok(UiAction::ChangeOutput(idx)),
+                            }
                         }
                         continue;
+                    } else if ui_state.is_editing_sweeten_lookback {
+                        match key.code {
+                            KeyCode::Char(c) if c.is_ascii_digit() => {
+                                if ui_state.clear_sweeten_lookback {
+                                    ui_state.sweeten_lookback_input.clear();
+                                    ui_state.clear_sweeten_lookback = false;
+                                }
+                                if ui_state.sweeten_lookback_input.len() < 5 {
+                                    ui_state.sweeten_lookback_input.push(c);
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                ui_state.clear_sweeten_lookback = false;
+                                ui_state.sweeten_lookback_input.pop();
+                            }
+                            KeyCode::Enter => {
+                                if ui_state.sweeten_lookback_input.is_empty() {
+                                    ui_state.sweeten_lookback_input = "100".to_string();
+                                }
+                                ui_state.is_editing_sweeten_lookback = false;
+                                ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                            }
+                            KeyCode::Esc => {
+                                ui_state.is_editing_sweeten_lookback = false;
+                            }
+                            _ => {}
+                        }
                     } else if ui_state.is_editing_pb {
                         match key.code {
                             KeyCode::Char(c) if c.is_ascii_digit() => { 
@@ -912,21 +1123,79 @@ pub fn run_tui(
                                         if s.is_mpe { s.pitch_bend_range = 48; if let Some(conn) = &mut s.out_conn { send_mpe_configuration(conn, 15); } ui_state.logs.push("Switched to MPE. Pitch bend range locked to 48.".to_string()); } 
                                         else { s.pitch_bend_range = 12; ui_state.logs.push("Switched to Multi-timbral. Pitch bend range reset to 12.".to_string()); }
                                     }
+                                    Focus::SweetenToggle => {
+                                        if ui_state.active_tuning_mode == "sweetened_41" {
+                                            ui_state.active_tuning_mode = "equal_division".to_string();
+                                            match apply_equal_division(state_mutex.clone(), &ui_state.divisions_input, &ui_state.interval_input) {
+                                                Ok(msg) => ui_state.logs.push(format!("Sweetened 41-EDO disabled. {}", msg)),
+                                                Err(e) => ui_state.logs.push(format!("ED Error: {}", e)),
+                                            }
+                                        } else {
+                                            ui_state.apply_sweetener_change(state_mutex.clone(), true);
+                                        }
+                                    }
+                                    Focus::SweetenStrength => {
+                                        ui_state.sweeten_strength = if ui_state.sweeten_strength >= 100 { 0 } else { (ui_state.sweeten_strength + 5).min(100) };
+                                        ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                                    }
+                                    Focus::SweetenCentering => {
+                                        ui_state.sweeten_centering = match ui_state.sweeten_centering {
+                                            CenteringMethod::MinMax => CenteringMethod::ZeroSum,
+                                            CenteringMethod::ZeroSum => CenteringMethod::MinMax,
+                                        };
+                                        ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                                    }
+                                    Focus::SweetenScaling => {
+                                        ui_state.sweeten_scaling = match ui_state.sweeten_scaling {
+                                            SweetenScaling::Clamp => SweetenScaling::Linear,
+                                            SweetenScaling::Linear => SweetenScaling::Clamp,
+                                        };
+                                        ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                                    }
+                                    Focus::SweetenMeantone => {
+                                        ui_state.sweeten_meantone = !ui_state.sweeten_meantone;
+                                        ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                                    }
+                                    Focus::SweetenInputMode => {
+                                        ui_state.sweeten_input_mode = match ui_state.sweeten_input_mode {
+                                            EdostepInputMode::Linear41 => EdostepInputMode::QuantizeCurrentTuning,
+                                            EdostepInputMode::QuantizeCurrentTuning => EdostepInputMode::KiteGuitar,
+                                            EdostepInputMode::KiteGuitar => EdostepInputMode::QuarterFifth,
+                                            EdostepInputMode::QuarterFifth => EdostepInputMode::Linear41,
+                                        };
+                                        ui_state.apply_sweetener_change(state_mutex.clone(), true);
+                                    }
+                                    Focus::SweetenLookbackMs => {
+                                        ui_state.is_editing_sweeten_lookback = true;
+                                        ui_state.clear_sweeten_lookback = true;
+                                    }
                                     Focus::Channel(i) => { let mut s = state_mutex.lock().unwrap(); if s.is_mpe && i == 0 { ui_state.logs.push("Channel 1 is MPE Master (cannot disable).".to_string()); } else { s.channel_enabled[i] = !s.channel_enabled[i]; } }
                                     Focus::Notepad => { ui_state.is_typing_in_notepad = true; ui_state.logs.push("Entered Notepad. Press Esc to exit. Press Tab to switch files.".to_string()); }
                                     Focus::CommandInput => {
                                         let cmd = ui_state.input.trim().to_string(); ui_state.input.clear();
                                         if cmd == "q" { return Ok(UiAction::Quit); }
-                                        if update_tuning(state_mutex.clone(), &cmd) { ui_state.logs.push(format!("Preset {} loaded.", cmd)); } else { ui_state.logs.push(format!("Unknown command: {}", cmd)); }
+                                        if update_tuning(state_mutex.clone(), &cmd) {
+                                            ui_state.active_tuning_mode = "equal_division".to_string();
+                                            ui_state.logs.push(format!("Preset {} loaded.", cmd));
+                                        } else {
+                                            ui_state.logs.push(format!("Unknown command: {}", cmd));
+                                        }
                                     }
                                 }
                             }
+                            KeyCode::Char('+') | KeyCode::Char('=') if ui_state.focus == Focus::SweetenStrength => {
+                                ui_state.sweeten_strength = ui_state.sweeten_strength.saturating_add(5).min(100);
+                                ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                            }
+                            KeyCode::Char('-') if ui_state.focus == Focus::SweetenStrength => {
+                                ui_state.sweeten_strength = ui_state.sweeten_strength.saturating_sub(5);
+                                ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                            }
                             KeyCode::Char(c) => { if ui_state.focus == Focus::CommandInput { ui_state.input.push(c); } }
-                            KeyCode::Backspace => { if ui_state.focus == Focus::CommandInput { ui_state.input.pop(); } }
+                            KeyCode::Backspace if ui_state.focus == Focus::CommandInput => { ui_state.input.pop(); }
                             _ => {}
                         }
                     }
-                }
             }
         } else {
             let mut s = state_mutex.lock().unwrap();

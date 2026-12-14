@@ -1,9 +1,19 @@
-use std::fs;
-use std::io::{stdin, stdout, Write};
-use std::sync::{Arc, Mutex};
-use crate::midi::MidiState;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Write, stdin, stdout};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::midi::MidiState;
+use crate::sweetener::{
+    CenteringMethod, EDO, EdostepInputMode, SweetenScaling, SweetenerConfig, SweetenerTables,
+};
+
+/// Column stride per row for isomorphic grid input modes (`KiteGuitar` and `QuarterFifth`).
+/// Uses an 8-column grid layout relative to `ref_midi` (`row = delta.div_euclid(8)`, `col = delta.rem_euclid(8)`).
+/// Adjust to `16` for legacy 16-stride Launchpad S note layouts.
+pub const ISO_GRID_STRIDE: i16 = 8;
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct PresetEqualDivision {
@@ -32,6 +42,58 @@ pub struct PresetFile {
     pub kbm: String,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct PresetSweetened41 {
+    pub strength: f32,
+    pub centering: CenteringMethod,
+    pub scaling: SweetenScaling,
+    pub temper_meantone: bool,
+    pub odd_limit: u8,
+    pub lookback_ms: u64,
+    pub input_mode: EdostepInputMode,
+    pub ref_midi: u8,
+    pub ref_hz: f32,
+}
+
+impl Default for PresetSweetened41 {
+    fn default() -> Self {
+        SweetenerConfig::default().into()
+    }
+}
+
+impl From<SweetenerConfig> for PresetSweetened41 {
+    fn from(c: SweetenerConfig) -> Self {
+        Self {
+            strength: c.strength,
+            centering: c.centering,
+            scaling: c.scaling,
+            temper_meantone: c.temper_meantone,
+            odd_limit: c.odd_limit,
+            lookback_ms: c.lookback_ms,
+            input_mode: c.input_mode,
+            ref_midi: c.ref_midi,
+            ref_hz: c.ref_hz,
+        }
+    }
+}
+
+impl From<PresetSweetened41> for SweetenerConfig {
+    fn from(p: PresetSweetened41) -> Self {
+        Self {
+            strength: p.strength,
+            centering: p.centering,
+            scaling: p.scaling,
+            temper_meantone: p.temper_meantone,
+            odd_limit: p.odd_limit,
+            lookback_ms: p.lookback_ms,
+            input_mode: p.input_mode,
+            ref_midi: p.ref_midi,
+            ref_hz: p.ref_hz,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Preset {
     pub input_device: String,
@@ -43,6 +105,8 @@ pub struct Preset {
     pub equal_division: PresetEqualDivision,
     pub guitar_grid: PresetGuitarGrid,
     pub file: PresetFile,
+    #[serde(default)]
+    pub sweetened_41: Option<PresetSweetened41>,
 }
 
 pub type PresetsConfig = BTreeMap<String, Preset>;
@@ -96,6 +160,85 @@ pub fn parse_interval(token: &str) -> Result<f32, String> {
     }
 }
 
+fn disable_sweetener(state: &mut MidiState) {
+    state.sweetener_enabled = false;
+    state.note_to_edostep = [None; 128];
+    state.class_note_ons = [0; EDO];
+    state.current_class_cents = [0.0; EDO];
+    state.last_note_on_time = None;
+    state.last_note_on_edostep = None;
+    state.last_sweeten_summary = "Inactive".to_string();
+}
+
+pub fn apply_sweetened_41_tuning(
+    state_mutex: Arc<Mutex<MidiState>>,
+    config: SweetenerConfig,
+) -> Result<String, String> {
+    if config.ref_hz <= 0.0 || !config.ref_hz.is_finite() {
+        return Err("Ref Hz must be a positive finite number".into());
+    }
+    if config.ref_midi >= 128 {
+        return Err("Ref MIDI note must be 0..=127".into());
+    }
+
+    let mut state = state_mutex.lock().unwrap();
+    let mut new_note_to_edostep = [None; 128];
+    let mut new_tuning = [0.0_f32; 128];
+
+    for note in 0..128usize {
+        let step_opt = match config.input_mode {
+            EdostepInputMode::Linear41 => Some(note as i16 - config.ref_midi as i16),
+            EdostepInputMode::QuantizeCurrentTuning => {
+                let hz = state.tuning[note];
+                if hz > 0.0 {
+                    Some((EDO as f32 * (hz / config.ref_hz).log2()).round() as i16)
+                } else {
+                    None
+                }
+            }
+            EdostepInputMode::KiteGuitar => {
+                let delta = note as i16 - config.ref_midi as i16;
+                let row = delta.div_euclid(ISO_GRID_STRIDE);
+                let col = delta.rem_euclid(ISO_GRID_STRIDE);
+                Some(row * 13 + col * 2)
+            }
+            EdostepInputMode::QuarterFifth => {
+                let delta = note as i16 - config.ref_midi as i16;
+                let row = delta.div_euclid(ISO_GRID_STRIDE);
+                let col = delta.rem_euclid(ISO_GRID_STRIDE);
+                Some(row + col * 6)
+            }
+        };
+
+        new_note_to_edostep[note] = step_opt;
+        if let Some(step) = step_opt {
+            new_tuning[note] = config.ref_hz * 2.0_f32.powf(step as f32 / EDO as f32);
+        }
+    }
+
+    let rebuilt = SweetenerTables::new(config.odd_limit);
+    if state.sweetener_tables.odd_limit() != rebuilt.odd_limit() {
+        state.sweetener_tables = rebuilt;
+    }
+
+    let summary = format!(
+        "Applied Sweetened 41-EDO ({:?}, ref {} @ {:.2} Hz)",
+        config.input_mode, config.ref_midi, config.ref_hz
+    );
+
+    state.tuning = new_tuning;
+    state.note_to_edostep = new_note_to_edostep;
+    state.sweetener_config = config;
+    state.sweetener_enabled = true;
+    state.class_note_ons = [0; EDO];
+    state.current_class_cents = [0.0; EDO];
+    state.last_note_on_time = None;
+    state.last_note_on_edostep = None;
+    state.last_sweeten_summary = "Ready (41-EDO)".to_string();
+
+    Ok(summary)
+}
+
 pub fn apply_equal_division(state_mutex: Arc<Mutex<MidiState>>, divisions_str: &str, interval_str: &str) -> Result<String, String> {
     let divisions: f32 = divisions_str.parse().map_err(|_| "Invalid divisions integer")?;
     if divisions <= 0.0 { return Err("Divisions must be > 0".into()); }
@@ -104,6 +247,7 @@ pub fn apply_equal_division(state_mutex: Arc<Mutex<MidiState>>, divisions_str: &
     if ratio <= 0.0 { return Err("Interval ratio must be > 0".into()); }
 
     let mut state = state_mutex.lock().unwrap();
+    disable_sweetener(&mut state);
     let pitch_ref = state.synth_ref_note as f32;
     let pitch_center = state.synth_pitch_center;
 
@@ -114,6 +258,7 @@ pub fn apply_equal_division(state_mutex: Arc<Mutex<MidiState>>, divisions_str: &
     Ok(format!("Applied Equal Division: {} steps of {}", divisions_str, interval_str))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_grid_tuning(
     state_mutex: Arc<Mutex<MidiState>>,
     is_ji: bool,
@@ -178,6 +323,7 @@ pub fn apply_grid_tuning(
         }
         
         let mut state = state_mutex.lock().unwrap();
+        disable_sweetener(&mut state);
         state.tuning = new_tuning;
         return Ok("Mapped Guitar Grid to JI Ratios!".to_string());
     }
@@ -214,6 +360,7 @@ pub fn apply_grid_tuning(
     }
 
     let mut state = state_mutex.lock().unwrap();
+    disable_sweetener(&mut state);
     state.tuning = new_tuning;
     Ok(format!("Mapped Guitar Grid to {} EDO!", edo))
 }
@@ -246,7 +393,9 @@ pub fn apply_custom_tuning(state_mutex: Arc<Mutex<MidiState>>, multipliers: &[f3
         new_tuning[i as usize] = base_freq * calc_ratio(degree);
     }
     
-    state_mutex.lock().unwrap().tuning = new_tuning;
+    let mut state = state_mutex.lock().unwrap();
+    disable_sweetener(&mut state);
+    state.tuning = new_tuning;
     Ok(())
 }
 
@@ -328,7 +477,7 @@ pub fn update_tuning(state_mutex: Arc<Mutex<MidiState>>, choice: &str) -> bool {
         '3' => { 
             let ratios = [1.0, 17.0/16.0, 9.0/8.0, 6.0/5.0, 5.0/4.0, 4.0/3.0, 11.0/8.0, 3.0/2.0, 13.0/8.0, 5.0/3.0, 7.0/4.0, 15.0/8.0];
             let base_c_freq = pitch_center * (3.0 / 5.0); 
-            for i in 0..128 { state.tuning[i] = base_c_freq * ratios[(i % 12) as usize] * 2.0f32.powi((i / 12) as i32 - 5); }
+            for i in 0..128 { state.tuning[i] = base_c_freq * ratios[i % 12] * 2.0f32.powi((i / 12) as i32 - 5); }
         }
         '4'..='9' => { 
             let n = match choice_char { '4'=>17, '5'=>19, '6'=>22, '7'=>31, '8'=>41, '9'=>53, _=>12 };
@@ -336,5 +485,121 @@ pub fn update_tuning(state_mutex: Arc<Mutex<MidiState>>, choice: &str) -> bool {
         }
         _ => return false,
     }
+    disable_sweetener(&mut state);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backwards_compatible_presets_yml_deserialization() {
+        let yaml = include_str!("../presets.yml");
+        let parsed: PresetsConfig =
+            serde_saphyr::from_str(yaml).expect("existing presets.yml should deserialize");
+        assert!(parsed.contains_key("preset1"));
+        assert!(parsed["preset1"].sweetened_41.is_none());
+    }
+
+    #[test]
+    fn sweetened_41_preset_round_trip() {
+        let mut cfg = PresetsConfig::new();
+        let p = Preset {
+            active: "sweetened_41".to_string(),
+            sweetened_41: Some(PresetSweetened41 {
+                strength: 0.75,
+                centering: CenteringMethod::ZeroSum,
+                scaling: SweetenScaling::Linear,
+                temper_meantone: false,
+                odd_limit: 19,
+                lookback_ms: 150,
+                input_mode: EdostepInputMode::KiteGuitar,
+                ref_midi: 60,
+                ref_hz: 261.62558,
+            }),
+            ..Preset::default()
+        };
+        cfg.insert("preset9".to_string(), p);
+
+        let yaml = serde_saphyr::to_string(&cfg).expect("serialize preset");
+        let decoded: PresetsConfig = serde_saphyr::from_str(&yaml).expect("deserialize preset");
+        let s41 = decoded["preset9"].sweetened_41.as_ref().unwrap();
+        assert_eq!(s41.centering, CenteringMethod::ZeroSum);
+        assert_eq!(s41.scaling, SweetenScaling::Linear);
+        assert_eq!(s41.input_mode, EdostepInputMode::KiteGuitar);
+        assert!(!s41.temper_meantone);
+        assert_eq!(s41.lookback_ms, 150);
+    }
+
+    #[test]
+    fn switching_away_disables_sweetener() {
+        let state = Arc::new(Mutex::new(MidiState::default()));
+        apply_sweetened_41_tuning(state.clone(), SweetenerConfig::default()).unwrap();
+        assert!(state.lock().unwrap().sweetener_enabled);
+
+        apply_equal_division(state.clone(), "12", "2/1").unwrap();
+        assert!(!state.lock().unwrap().sweetener_enabled);
+
+        apply_sweetened_41_tuning(state.clone(), SweetenerConfig::default()).unwrap();
+        let open = [
+            "1/1".to_string(),
+            "1/1".to_string(),
+            "1/1".to_string(),
+            "1/1".to_string(),
+            "1/1".to_string(),
+            "1/1".to_string(),
+            "1/1".to_string(),
+            "1/1".to_string(),
+        ];
+        apply_grid_tuning(
+            state.clone(),
+            true,
+            false,
+            "41",
+            "69",
+            "440",
+            &open,
+            &["5/4".to_string()],
+            "0",
+            "0",
+        )
+        .unwrap();
+        assert!(!state.lock().unwrap().sweetener_enabled);
+
+        apply_sweetened_41_tuning(state.clone(), SweetenerConfig::default()).unwrap();
+        let open_edo: [String; 8] = std::array::from_fn(|_| "0".to_string());
+        apply_grid_tuning(
+            state.clone(),
+            false,
+            false,
+            "41",
+            "69",
+            "440",
+            &open_edo,
+            &["2".to_string()],
+            "0",
+            "0",
+        )
+        .unwrap();
+        assert!(!state.lock().unwrap().sweetener_enabled);
+
+        apply_sweetened_41_tuning(state.clone(), SweetenerConfig::default()).unwrap();
+        let kbm = Kbm {
+            map_size: 0,
+            first_note: 0,
+            last_note: 127,
+            middle_note: 69,
+            ref_note: 69,
+            ref_freq: 440.0,
+            formal_octave: 12,
+            mapping: vec![],
+        };
+        apply_custom_tuning(state.clone(), &[1.0, 2.0], &kbm).unwrap();
+        assert!(!state.lock().unwrap().sweetener_enabled);
+
+        apply_sweetened_41_tuning(state.clone(), SweetenerConfig::default()).unwrap();
+        assert!(update_tuning(state.clone(), "1"));
+        assert!(!state.lock().unwrap().sweetener_enabled);
+    }
 }
