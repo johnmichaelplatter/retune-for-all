@@ -17,10 +17,13 @@ use ratatui_textarea::TextArea;
 use tui_menu::{Menu, MenuItem, MenuState, MenuEvent};
 
 use crate::midi::{MidiState, rebend_active_voices, recompute_sweetening, send_mpe_configuration};
-use crate::sweetener::{CenteringMethod, EdostepInputMode, SweetenScaling, SweetenerConfig};
+use crate::sweetener::{
+    CenteringMethod, EdostepInputMode, MAX_ODD_LIMIT, MIN_ODD_LIMIT, SweetenScaling,
+    SweetenerConfig, SweetenerTables, sanitize_odd_limit,
+};
 use crate::tuning::{
     Preset, PresetSweetened41, PresetsConfig, apply_equal_division, apply_grid_tuning,
-    apply_sweetened_41_tuning, prompt_input, update_tuning,
+    apply_sweetened_41_grid_tuning, apply_sweetened_41_tuning, prompt_input, update_tuning,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +39,7 @@ pub enum Focus {
     GridModeToggle, GridEdo, GridRefMidi, GridRefPitch, GridHoriz, GridCapo, GridOctave,
     GridUnequalToggle, GridUnequal(usize), GridOpen(usize),
     SweetenToggle, SweetenStrength, SweetenCentering, SweetenScaling,
-    SweetenMeantone, SweetenInputMode, SweetenLookbackMs,
+    SweetenMeantone, SweetenOddLimit, SweetenInputMode, SweetenLookbackMs,
     CommandInput, Notepad,
 }
 
@@ -84,8 +87,10 @@ pub struct UiState {
     pub presets: PresetsConfig,
     pub pending_action: Option<char>, 
     pub active_tuning_mode: String,
+    pub pre_sweeten_mode: String,
 
     pub sweeten_strength: u8,
+    pub is_editing_sweeten_strength: bool,
     pub sweeten_centering: CenteringMethod,
     pub sweeten_scaling: SweetenScaling,
     pub sweeten_meantone: bool,
@@ -94,6 +99,7 @@ pub struct UiState {
     pub is_editing_sweeten_lookback: bool,
     pub clear_sweeten_lookback: bool,
     pub sweeten_odd_limit: u8,
+    pub is_editing_sweeten_odd_limit: bool,
     pub sweeten_ref_midi: u8,
     pub sweeten_ref_hz: f32,
 }
@@ -155,8 +161,10 @@ impl Default for UiState {
             presets: crate::tuning::load_presets_from_file(),
             pending_action: None,
             active_tuning_mode: "equal_division".to_string(),
+            pre_sweeten_mode: "equal_division".to_string(),
 
             sweeten_strength: 100,
+            is_editing_sweeten_strength: false,
             sweeten_centering: CenteringMethod::MinMax,
             sweeten_scaling: SweetenScaling::Clamp,
             sweeten_meantone: true,
@@ -165,6 +173,7 @@ impl Default for UiState {
             is_editing_sweeten_lookback: false,
             clear_sweeten_lookback: false,
             sweeten_odd_limit: 21,
+            is_editing_sweeten_odd_limit: false,
             sweeten_ref_midi: 69,
             sweeten_ref_hz: 440.0,
         }
@@ -172,13 +181,17 @@ impl Default for UiState {
 }
 
 impl UiState {
+    pub fn is_sweeten_active(&self) -> bool {
+        self.active_tuning_mode == "sweetened_41"
+    }
+
     pub fn build_sweetener_config(&self) -> SweetenerConfig {
         SweetenerConfig {
             strength: (self.sweeten_strength.min(100) as f32) / 100.0,
             centering: self.sweeten_centering,
             scaling: self.sweeten_scaling,
             temper_meantone: self.sweeten_meantone,
-            odd_limit: self.sweeten_odd_limit,
+            odd_limit: sanitize_odd_limit(self.sweeten_odd_limit),
             lookback_ms: self.sweeten_lookback_input.parse::<u64>().unwrap_or(100),
             input_mode: self.sweeten_input_mode,
             ref_midi: self.sweeten_ref_midi,
@@ -186,19 +199,83 @@ impl UiState {
         }
     }
 
-    fn apply_sweetener_change(&mut self, state_mutex: Arc<Mutex<MidiState>>, reset_mapping: bool) {
-        let cfg = self.build_sweetener_config();
-        if self.active_tuning_mode == "sweetened_41" && !reset_mapping {
+    fn apply_current_grid(&mut self, state_mutex: Arc<Mutex<MidiState>>) {
+        let horiz = if self.grid_unequal_toggle {
+            self.grid_unequal.to_vec()
+        } else {
+            vec![self.grid_horiz.clone()]
+        };
+        if self.is_sweeten_active() {
+            self.sweeten_input_mode = EdostepInputMode::GuitarGrid;
+            let cfg = self.build_sweetener_config();
+            match apply_sweetened_41_grid_tuning(
+                state_mutex,
+                cfg,
+                &self.grid_ref_pitch,
+                &self.grid_open,
+                &horiz,
+                &self.grid_capo,
+                &self.grid_octave,
+            ) {
+                Ok(msg) => self.logs.push(msg),
+                Err(e) => self.logs.push(format!("Grid Error: {}", e)),
+            }
+        } else {
+            self.active_tuning_mode = "guitar_grid".to_string();
+            match apply_grid_tuning(
+                state_mutex,
+                self.grid_is_ji,
+                self.grid_unequal_toggle,
+                &self.grid_edo,
+                &self.grid_ref_midi,
+                &self.grid_ref_pitch,
+                &self.grid_open,
+                &horiz,
+                &self.grid_capo,
+                &self.grid_octave,
+            ) {
+                Ok(msg) => self.logs.push(msg),
+                Err(e) => self.logs.push(format!("Grid Error: {}", e)),
+            }
+        }
+    }
+
+    fn apply_sweetener_change(
+        &mut self,
+        state_mutex: Arc<Mutex<MidiState>>,
+        reset_mapping: bool,
+        activate_if_off: bool,
+    ) {
+        if !self.is_sweeten_active() && !activate_if_off {
+            return;
+        }
+        if self.is_sweeten_active() && !reset_mapping {
+            let cfg = self.build_sweetener_config();
             let mut s = state_mutex.lock().unwrap();
+            let target_odd = sanitize_odd_limit(cfg.odd_limit);
+            if s.sweetener_tables.odd_limit() != target_odd {
+                s.sweetener_tables = SweetenerTables::new(target_odd);
+            }
             s.sweetener_config = cfg;
             recompute_sweetening(&mut s);
             rebend_active_voices(&mut s);
             return;
         }
+        if !self.is_sweeten_active() {
+            self.pre_sweeten_mode = self.active_tuning_mode.clone();
+            if self.pre_sweeten_mode == "guitar_grid" {
+                self.sweeten_input_mode = EdostepInputMode::GuitarGrid;
+            }
+        }
         self.active_tuning_mode = "sweetened_41".to_string();
-        match apply_sweetened_41_tuning(state_mutex, cfg) {
-            Ok(msg) => self.logs.push(msg),
-            Err(e) => self.logs.push(format!("Sweetened 41-EDO Error: {}", e)),
+        if self.sweeten_input_mode == EdostepInputMode::GuitarGrid {
+            self.apply_current_grid(state_mutex);
+        } else {
+            let cfg = self.build_sweetener_config();
+            match apply_sweetened_41_tuning(state_mutex, cfg) {
+                Ok(msg) => self.logs.push(msg),
+                Err(e) => self.logs.push(format!("Sweetened 41-EDO Error: {}", e)),
+            }
         }
     }
 
@@ -230,7 +307,7 @@ impl UiState {
                 self.sweeten_meantone = s41.temper_meantone;
                 self.sweeten_input_mode = s41.input_mode;
                 self.sweeten_lookback_input = s41.lookback_ms.to_string();
-                self.sweeten_odd_limit = s41.odd_limit;
+                self.sweeten_odd_limit = sanitize_odd_limit(s41.odd_limit);
                 self.sweeten_ref_midi = s41.ref_midi;
                 self.sweeten_ref_hz = s41.ref_hz;
             }
@@ -265,7 +342,14 @@ impl UiState {
                     let _ = apply_grid_tuning(state_mutex.clone(), self.grid_is_ji, self.grid_unequal_toggle, &self.grid_edo, &self.grid_ref_midi, &self.grid_ref_pitch, &self.grid_open, &horiz, &self.grid_capo, &self.grid_octave);
                 }
                 "file" => { let _ = crate::tuning::sync_notepad_tuning(state_mutex.clone(), self.scl_textarea.lines(), self.kbm_textarea.lines()); }
-                "sweetened_41" => { let _ = apply_sweetened_41_tuning(state_mutex.clone(), self.build_sweetener_config()); }
+                "sweetened_41" => {
+                    if self.sweeten_input_mode == EdostepInputMode::GuitarGrid {
+                        let horiz = if self.grid_unequal_toggle { self.grid_unequal.to_vec() } else { vec![self.grid_horiz.clone()] };
+                        let _ = apply_sweetened_41_grid_tuning(state_mutex.clone(), self.build_sweetener_config(), &self.grid_ref_pitch, &self.grid_open, &horiz, &self.grid_capo, &self.grid_octave);
+                    } else {
+                        let _ = apply_sweetened_41_tuning(state_mutex.clone(), self.build_sweetener_config());
+                    }
+                }
                 _ => {}
             }
             self.logs.push(format!("Loaded {}", preset_key));
@@ -330,6 +414,7 @@ fn fmt_box<'a>(ui_state: &'a UiState, focus: Focus, val: &'a str) -> Span<'a> {
 }
 
 fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
+    let sweeten_locked = ui_state.is_sweeten_active();
     match direction {
         "Right" => match current {
             Focus::Input => Focus::Output,
@@ -339,8 +424,8 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::Channel(i) if i < 15 => Focus::Channel(i + 1),
             Focus::GridUnequal(8) | Focus::GridOctave | Focus::GridRefPitch | Focus::GridUnequalToggle | Focus::Interval => Focus::Notepad,
             Focus::Divisions => Focus::Interval,
-            Focus::GridOpen(0) => Focus::GridModeToggle,
-            Focus::GridModeToggle => if ui_state.grid_is_ji { Focus::GridRefMidi } else { Focus::GridEdo },
+            Focus::GridOpen(0) => if sweeten_locked { Focus::GridRefMidi } else { Focus::GridModeToggle },
+            Focus::GridModeToggle => if sweeten_locked || ui_state.grid_is_ji { Focus::GridRefMidi } else { Focus::GridEdo },
             Focus::GridEdo => Focus::GridRefMidi,
             Focus::GridRefMidi => Focus::GridRefPitch,
             Focus::GridHoriz => Focus::GridCapo,
@@ -348,13 +433,14 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::GridUnequal(i) if i < 8 => Focus::GridUnequal(i + 1),
             Focus::GridOpen(1) => if ui_state.grid_unequal_toggle {Focus::GridCapo} else {Focus::GridHoriz},
             Focus::GridOpen(3) => Focus::GridUnequalToggle,
-            Focus::GridOpen(4) if ui_state.grid_unequal_toggle => if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo },
+            Focus::GridOpen(4) if ui_state.grid_unequal_toggle => if sweeten_locked { Focus::GridRefMidi } else if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo },
             Focus::GridOpen(i) if i > 3 => Focus::GridUnequalToggle,
             Focus::SweetenToggle => Focus::SweetenStrength,
             Focus::SweetenStrength => Focus::SweetenCentering,
             Focus::SweetenCentering => Focus::SweetenScaling,
             Focus::SweetenScaling | Focus::SweetenLookbackMs => Focus::Notepad,
-            Focus::SweetenMeantone => Focus::SweetenInputMode,
+            Focus::SweetenMeantone => Focus::SweetenOddLimit,
+            Focus::SweetenOddLimit => Focus::SweetenInputMode,
             Focus::SweetenInputMode => Focus::SweetenLookbackMs,
             _ => current,
         },
@@ -366,7 +452,7 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::Channel(i) if i > 0 => Focus::Channel(i - 1),
             Focus::Notepad => Focus::Divisions, 
             Focus::Interval => Focus::Divisions,
-            Focus::GridRefMidi => if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo },
+            Focus::GridRefMidi => if sweeten_locked { Focus::GridOpen(0) } else if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo },
             Focus::GridEdo => Focus::GridModeToggle,
             Focus::GridModeToggle => Focus::GridOpen(0),
             Focus::GridRefPitch => Focus::GridRefMidi,
@@ -379,7 +465,8 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::SweetenStrength => Focus::SweetenToggle,
             Focus::SweetenCentering => Focus::SweetenStrength,
             Focus::SweetenScaling => Focus::SweetenCentering,
-            Focus::SweetenInputMode => Focus::SweetenMeantone,
+            Focus::SweetenOddLimit => Focus::SweetenMeantone,
+            Focus::SweetenInputMode => Focus::SweetenOddLimit,
             Focus::SweetenLookbackMs => Focus::SweetenInputMode,
             _ => current,
         },
@@ -394,15 +481,18 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::Channel(_) => Focus::Input,
             Focus::CommandInput => Focus::SweetenMeantone,
             Focus::SweetenMeantone => Focus::SweetenToggle,
-            Focus::SweetenInputMode => Focus::SweetenStrength,
-            Focus::SweetenLookbackMs => Focus::SweetenCentering,
+            Focus::SweetenOddLimit => Focus::SweetenStrength,
+            Focus::SweetenInputMode => Focus::SweetenCentering,
+            Focus::SweetenLookbackMs => Focus::SweetenScaling,
             Focus::SweetenToggle | Focus::SweetenStrength | Focus::SweetenCentering | Focus::SweetenScaling => {
                 if ui_state.grid_unequal_toggle { Focus::GridUnequal(0) } else { Focus::GridOpen(7) }
             }
             Focus::GridOpen(i) if i > 0 => Focus::GridOpen(i - 1),
             Focus::GridOpen(0) => Focus::Divisions,
             Focus::GridUnequal(_) => Focus::GridUnequalToggle,
-            Focus::GridUnequalToggle => if ui_state.grid_unequal_toggle { if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo } } else {Focus::GridHoriz},
+            Focus::GridUnequalToggle => if ui_state.grid_unequal_toggle {
+                if sweeten_locked { Focus::GridRefMidi } else if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo }
+            } else { Focus::GridHoriz },
             Focus::Notepad => Focus::Channel(0), 
             _ => current,
         },
@@ -423,9 +513,10 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::GridUnequalToggle => if ui_state.grid_unequal_toggle {Focus::GridUnequal(0)} else {Focus::SweetenToggle},
             Focus::GridUnequal(_) => Focus::SweetenToggle,
             Focus::SweetenToggle => Focus::SweetenMeantone,
-            Focus::SweetenStrength => Focus::SweetenInputMode,
-            Focus::SweetenCentering | Focus::SweetenScaling => Focus::SweetenLookbackMs,
-            Focus::SweetenMeantone | Focus::SweetenInputMode | Focus::SweetenLookbackMs => Focus::CommandInput,
+            Focus::SweetenStrength => Focus::SweetenOddLimit,
+            Focus::SweetenCentering => Focus::SweetenInputMode,
+            Focus::SweetenScaling => Focus::SweetenLookbackMs,
+            Focus::SweetenMeantone | Focus::SweetenOddLimit | Focus::SweetenInputMode | Focus::SweetenLookbackMs => Focus::CommandInput,
             _ => current,
         },
         _ => current,
@@ -493,8 +584,16 @@ fn render_equal_division_panel(f: &mut Frame, ui_state: &UiState, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(ed_row)).block(Block::default().title(" Equal Division ").borders(Borders::ALL).border_style(Style::default().fg(Color::Green))), area);
 }
 
-fn render_grid_panel(f: &mut Frame, ui_state: &UiState, area: Rect) {
-    let grid_block = Block::default().title(" Guitar Grid ").borders(Borders::ALL).border_style(Style::default().fg(Color::Green));
+fn render_grid_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiState, area: Rect) {
+    let sweeten_locked = midi_state.sweetener_enabled;
+    let is_sweeten_grid = sweeten_locked && ui_state.sweeten_input_mode == EdostepInputMode::GuitarGrid;
+    let grid_title = if sweeten_locked {
+        " Guitar Grid (41-EDO Locked) "
+    } else {
+        " Guitar Grid "
+    };
+    let grid_border = if is_sweeten_grid { Color::Cyan } else { Color::Green };
+    let grid_block = Block::default().title(grid_title).borders(Borders::ALL).border_style(Style::default().fg(grid_border));
     let inner_grid_area = grid_block.inner(area);
     f.render_widget(grid_block, area);
 
@@ -515,13 +614,23 @@ fn render_grid_panel(f: &mut Frame, ui_state: &UiState, area: Rect) {
     f.render_widget(Paragraph::new(string_lines), grid_splits[0]);
     
     let mut g_row1 = vec![];
+    let effective_is_ji = !sweeten_locked && ui_state.grid_is_ji;
     
-    let mode_str = if ui_state.grid_is_ji { "[JI ]" } else { "[EDO]" };
-    let mode_style = if ui_state.focus == Focus::GridModeToggle { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default() };
+    let mode_str = if effective_is_ji { "[JI ]" } else { "[EDO]" };
+    let mode_style = if sweeten_locked {
+        Style::default().fg(Color::DarkGray)
+    } else if ui_state.focus == Focus::GridModeToggle {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
     g_row1.extend(render_labeled("Mode: ", 0));
     g_row1.push(Span::styled(mode_str, mode_style));
 
-    if !ui_state.grid_is_ji {
+    if sweeten_locked {
+        g_row1.extend(render_labeled("  EDO: ", 2));
+        g_row1.push(Span::styled("[41]", Style::default().fg(Color::DarkGray)));
+    } else if !effective_is_ji {
         g_row1.extend(render_labeled("  EDO: ", 2)); 
         g_row1.push(fmt_box(ui_state, Focus::GridEdo, &ui_state.grid_edo));
     } else {
@@ -532,7 +641,7 @@ fn render_grid_panel(f: &mut Frame, ui_state: &UiState, area: Rect) {
     g_row1.extend(render_labeled("  Ref Hz: ", 7)); g_row1.push(fmt_box(ui_state, Focus::GridRefPitch, &ui_state.grid_ref_pitch));
     
     let mut g_row2 = vec![];
-    let horiz_label = if ui_state.grid_is_ji { "Horiz Int: " } else { "Horiz Step: " };
+    let horiz_label = if effective_is_ji { "Horiz Int: " } else { "Horiz Step: " };
     g_row2.extend(render_labeled(horiz_label, 0));
     
     let mut h_step_span = fmt_box(ui_state, Focus::GridHoriz, &ui_state.grid_horiz);
@@ -549,7 +658,7 @@ fn render_grid_panel(f: &mut Frame, ui_state: &UiState, area: Rect) {
 
     for span in &mut g_row3[1..] { span.style = span.style.patch(focus_style); }
     
-    let step_label = if ui_state.grid_is_ji { "Intervals: " } else { "Steps: " };
+    let step_label = if effective_is_ji { "Intervals: " } else { "Steps: " };
     let mut g_row4 = vec![Span::raw(step_label)];
     if ui_state.grid_unequal_toggle {
         for i in 0..8 {
@@ -579,7 +688,16 @@ fn render_sweetener_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiSt
     };
 
     let toggle_str = if is_active { "[ON ]" } else { "[OFF]" };
-    let strength_str = format!("[{:>3}%]", ui_state.sweeten_strength);
+    let strength_str = if ui_state.is_editing_sweeten_strength {
+        format!("<{:>3}%>", ui_state.sweeten_strength)
+    } else {
+        format!("[{:>3}%]", ui_state.sweeten_strength)
+    };
+    let strength_style = if ui_state.is_editing_sweeten_strength {
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        focus_style(Focus::SweetenStrength)
+    };
     let center_str = match ui_state.sweeten_centering {
         CenteringMethod::MinMax => "[MinMax ]",
         CenteringMethod::ZeroSum => "[ZeroSum]",
@@ -589,7 +707,18 @@ fn render_sweetener_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiSt
         SweetenScaling::Linear => "[Linear]",
     };
     let meantone_str = if ui_state.sweeten_meantone { "[On ]" } else { "[Off]" };
+    let odd_str = if ui_state.is_editing_sweeten_odd_limit {
+        format!("<{:>2}>", ui_state.sweeten_odd_limit)
+    } else {
+        format!("[{:>2}]", ui_state.sweeten_odd_limit)
+    };
+    let odd_style = if ui_state.is_editing_sweeten_odd_limit {
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        focus_style(Focus::SweetenOddLimit)
+    };
     let input_str = match ui_state.sweeten_input_mode {
+        EdostepInputMode::GuitarGrid => "[GtrGrid ]",
         EdostepInputMode::Linear41 => "[Linear41]",
         EdostepInputMode::QuantizeCurrentTuning => "[Quantize]",
         EdostepInputMode::KiteGuitar => "[KiteGtr ]",
@@ -605,7 +734,7 @@ fn render_sweetener_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiSt
     row1.extend(render_labeled("SWeeten: ", 1));
     row1.push(Span::styled(toggle_str, focus_style(Focus::SweetenToggle)));
     row1.push(Span::raw("  Strength: "));
-    row1.push(Span::styled(strength_str, focus_style(Focus::SweetenStrength)));
+    row1.push(Span::styled(strength_str, strength_style));
     row1.push(Span::raw("  Center: "));
     row1.push(Span::styled(center_str, focus_style(Focus::SweetenCentering)));
     row1.push(Span::raw("  Scale: "));
@@ -614,6 +743,8 @@ fn render_sweetener_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiSt
     let row2 = vec![
         Span::raw("Meantone: "),
         Span::styled(meantone_str, focus_style(Focus::SweetenMeantone)),
+        Span::raw("  OddLim: "),
+        Span::styled(odd_str, odd_style),
         Span::raw("  Input: "),
         Span::styled(input_str, focus_style(Focus::SweetenInputMode)),
         Span::raw("  Lookback: "),
@@ -733,7 +864,7 @@ pub fn run_tui(
             render_settings_panel(f, ui_state, &midi_state, main_chunks[0]);
             render_presets_panel(f, ui_state, main_chunks[1]);
             render_equal_division_panel(f, ui_state, left_chunks[0]);
-            render_grid_panel(f, ui_state, left_chunks[1]);
+            render_grid_panel(f, ui_state, &midi_state, left_chunks[1]);
             render_sweetener_panel(f, ui_state, &midi_state, left_chunks[2]);
             render_file_panel(f, ui_state, middle_chunks[1]);
             render_logs_panel(f, ui_state, main_chunks[3]);
@@ -784,6 +915,8 @@ pub fn run_tui(
                             && !ui_state.is_editing_divisions
                             && !ui_state.is_editing_interval
                             && !ui_state.is_editing_sweeten_lookback
+                            && !ui_state.is_editing_sweeten_strength
+                            && !ui_state.is_editing_sweeten_odd_limit
                             && !ui_state.is_menu_active
                             && !ui_state.is_editing_pb
                             && !ui_state.is_typing_in_notepad
@@ -853,8 +986,8 @@ pub fn run_tui(
                                 'c' => Some(Focus::Channel(0)),
                                 'd' => Some(Focus::Divisions),
                                 'n' => Some(Focus::Interval),
-                                'm' => Some(Focus::GridModeToggle),
-                                'e' => if ui_state.grid_is_ji { None } else { Some(Focus::GridEdo) },
+                                'm' => if ui_state.is_sweeten_active() { None } else { Some(Focus::GridModeToggle) },
+                                'e' => if ui_state.is_sweeten_active() || ui_state.grid_is_ji { None } else { Some(Focus::GridEdo) },
                                 'r' => Some(Focus::GridRefMidi),
                                 'z' => Some(Focus::GridRefPitch),
                                 'h' => Some(Focus::GridHoriz),
@@ -919,6 +1052,39 @@ pub fn run_tui(
                             }
                         }
                         continue;
+                    } else if ui_state.is_editing_sweeten_strength {
+                        match key.code {
+                            KeyCode::Up | KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => {
+                                ui_state.sweeten_strength = ui_state.sweeten_strength.saturating_add(5).min(100);
+                                ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
+                            }
+                            KeyCode::Down | KeyCode::Left | KeyCode::Char('-') => {
+                                ui_state.sweeten_strength = ui_state.sweeten_strength.saturating_sub(5);
+                                ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
+                            }
+                            KeyCode::Enter | KeyCode::Esc => {
+                                ui_state.is_editing_sweeten_strength = false;
+                            }
+                            _ => {}
+                        }
+                    } else if ui_state.is_editing_sweeten_odd_limit {
+                        match key.code {
+                            KeyCode::Up | KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => {
+                                ui_state.sweeten_odd_limit =
+                                    sanitize_odd_limit(ui_state.sweeten_odd_limit.saturating_add(2))
+                                        .min(MAX_ODD_LIMIT);
+                                ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
+                            }
+                            KeyCode::Down | KeyCode::Left | KeyCode::Char('-') => {
+                                ui_state.sweeten_odd_limit =
+                                    sanitize_odd_limit(ui_state.sweeten_odd_limit.saturating_sub(2).max(MIN_ODD_LIMIT));
+                                ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
+                            }
+                            KeyCode::Enter | KeyCode::Esc => {
+                                ui_state.is_editing_sweeten_odd_limit = false;
+                            }
+                            _ => {}
+                        }
                     } else if ui_state.is_editing_sweeten_lookback {
                         match key.code {
                             KeyCode::Char(c) if c.is_ascii_digit() => {
@@ -939,7 +1105,7 @@ pub fn run_tui(
                                     ui_state.sweeten_lookback_input = "100".to_string();
                                 }
                                 ui_state.is_editing_sweeten_lookback = false;
-                                ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                                ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
                             }
                             KeyCode::Esc => {
                                 ui_state.is_editing_sweeten_lookback = false;
@@ -1029,12 +1195,7 @@ pub fn run_tui(
                                 }
                             }
                             KeyCode::Enter => {
-                                ui_state.active_tuning_mode = "guitar_grid".to_string();
-                                let horiz = if ui_state.grid_unequal_toggle { ui_state.grid_unequal.to_vec() } else { vec![ui_state.grid_horiz.clone()] };
-                                
-                                match apply_grid_tuning(state_mutex.clone(), ui_state.grid_is_ji, ui_state.grid_unequal_toggle, &ui_state.grid_edo, &ui_state.grid_ref_midi, &ui_state.grid_ref_pitch, &ui_state.grid_open, &horiz, &ui_state.grid_capo, &ui_state.grid_octave) {
-                                    Ok(msg) => ui_state.logs.push(msg), Err(e) => ui_state.logs.push(format!("Grid Error: {}", e)),
-                                }
+                                ui_state.apply_current_grid(state_mutex.clone());
 
                                 // --- Auto-advance flow for spreadsheet entry ---
                                 match ui_state.focus {
@@ -1100,23 +1261,26 @@ pub fn run_tui(
                                     Focus::Divisions => { ui_state.is_editing_divisions = true; ui_state.clear_divisions = true; }
                                     Focus::Interval => { ui_state.is_editing_interval = true; ui_state.clear_interval = true; }
                                     Focus::GridModeToggle => {
-                                        ui_state.grid_is_ji = !ui_state.grid_is_ji;
-                                        ui_state.active_tuning_mode = "guitar_grid".to_string();
-                                        let horiz = if ui_state.grid_unequal_toggle { ui_state.grid_unequal.to_vec() } else { vec![ui_state.grid_horiz.clone()] };
-                                        match apply_grid_tuning(state_mutex.clone(), ui_state.grid_is_ji, ui_state.grid_unequal_toggle, &ui_state.grid_edo, &ui_state.grid_ref_midi, &ui_state.grid_ref_pitch, &ui_state.grid_open, &horiz, &ui_state.grid_capo, &ui_state.grid_octave) {
-                                            Ok(msg) => ui_state.logs.push(msg), Err(e) => ui_state.logs.push(format!("Grid Error: {}", e)),
+                                        if ui_state.is_sweeten_active() {
+                                            ui_state.logs.push("Guitar Grid Mode & EDO are locked to 41-EDO while Sweeten is ON.".to_string());
+                                        } else {
+                                            ui_state.grid_is_ji = !ui_state.grid_is_ji;
+                                            ui_state.apply_current_grid(state_mutex.clone());
                                         }
                                     }
-                                    Focus::GridEdo | Focus::GridRefMidi | Focus::GridRefPitch | Focus::GridHoriz | Focus::GridCapo | Focus::GridOctave | Focus::GridOpen(_) | Focus::GridUnequal(_) => {
+                                    Focus::GridEdo => {
+                                        if ui_state.is_sweeten_active() {
+                                            ui_state.logs.push("Guitar Grid EDO is locked to 41 while Sweeten is ON.".to_string());
+                                        } else {
+                                            ui_state.is_editing_grid = true; ui_state.clear_grid = true;
+                                        }
+                                    }
+                                    Focus::GridRefMidi | Focus::GridRefPitch | Focus::GridHoriz | Focus::GridCapo | Focus::GridOctave | Focus::GridOpen(_) | Focus::GridUnequal(_) => {
                                         ui_state.is_editing_grid = true; ui_state.clear_grid = true;
                                     }
                                     Focus::GridUnequalToggle => {
                                         ui_state.grid_unequal_toggle = !ui_state.grid_unequal_toggle;
-                                        ui_state.active_tuning_mode = "guitar_grid".to_string();                                        
-                                        let horiz = if ui_state.grid_unequal_toggle { ui_state.grid_unequal.to_vec() } else { vec![ui_state.grid_horiz.clone()] };
-                                        match apply_grid_tuning(state_mutex.clone(), ui_state.grid_is_ji, ui_state.grid_unequal_toggle, &ui_state.grid_edo, &ui_state.grid_ref_midi, &ui_state.grid_ref_pitch, &ui_state.grid_open, &horiz, &ui_state.grid_capo, &ui_state.grid_octave) {
-                                            Ok(msg) => ui_state.logs.push(msg), Err(e) => ui_state.logs.push(format!("Grid Error: {}", e)),
-                                        }
+                                        ui_state.apply_current_grid(state_mutex.clone());
                                     }
                                     Focus::Mode => {
                                         let mut s = state_mutex.lock().unwrap(); s.is_mpe = !s.is_mpe;
@@ -1124,46 +1288,63 @@ pub fn run_tui(
                                         else { s.pitch_bend_range = 12; ui_state.logs.push("Switched to Multi-timbral. Pitch bend range reset to 12.".to_string()); }
                                     }
                                     Focus::SweetenToggle => {
-                                        if ui_state.active_tuning_mode == "sweetened_41" {
-                                            ui_state.active_tuning_mode = "equal_division".to_string();
-                                            match apply_equal_division(state_mutex.clone(), &ui_state.divisions_input, &ui_state.interval_input) {
-                                                Ok(msg) => ui_state.logs.push(format!("Sweetened 41-EDO disabled. {}", msg)),
-                                                Err(e) => ui_state.logs.push(format!("ED Error: {}", e)),
+                                        if ui_state.is_sweeten_active() {
+                                            if ui_state.sweeten_input_mode == EdostepInputMode::GuitarGrid
+                                                || ui_state.pre_sweeten_mode == "guitar_grid"
+                                            {
+                                                ui_state.active_tuning_mode = "guitar_grid".to_string();
+                                                ui_state.apply_current_grid(state_mutex.clone());
+                                                ui_state.logs.push("Sweetened 41-EDO disabled; restored Guitar Grid.".to_string());
+                                            } else if ui_state.pre_sweeten_mode == "file" {
+                                                ui_state.active_tuning_mode = "file".to_string();
+                                                match crate::tuning::sync_notepad_tuning(state_mutex.clone(), ui_state.scl_textarea.lines(), ui_state.kbm_textarea.lines()) {
+                                                    Ok(msg) => ui_state.logs.push(format!("Sweetened 41-EDO disabled. {}", msg)),
+                                                    Err(e) => ui_state.logs.push(format!("Notepad Parse Error: {}", e)),
+                                                }
+                                            } else {
+                                                ui_state.active_tuning_mode = "equal_division".to_string();
+                                                match apply_equal_division(state_mutex.clone(), &ui_state.divisions_input, &ui_state.interval_input) {
+                                                    Ok(msg) => ui_state.logs.push(format!("Sweetened 41-EDO disabled. {}", msg)),
+                                                    Err(e) => ui_state.logs.push(format!("ED Error: {}", e)),
+                                                }
                                             }
                                         } else {
-                                            ui_state.apply_sweetener_change(state_mutex.clone(), true);
+                                            ui_state.apply_sweetener_change(state_mutex.clone(), true, true);
                                         }
                                     }
                                     Focus::SweetenStrength => {
-                                        ui_state.sweeten_strength = if ui_state.sweeten_strength >= 100 { 0 } else { (ui_state.sweeten_strength + 5).min(100) };
-                                        ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                                        ui_state.is_editing_sweeten_strength = true;
                                     }
                                     Focus::SweetenCentering => {
                                         ui_state.sweeten_centering = match ui_state.sweeten_centering {
                                             CenteringMethod::MinMax => CenteringMethod::ZeroSum,
                                             CenteringMethod::ZeroSum => CenteringMethod::MinMax,
                                         };
-                                        ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                                        ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
                                     }
                                     Focus::SweetenScaling => {
                                         ui_state.sweeten_scaling = match ui_state.sweeten_scaling {
                                             SweetenScaling::Clamp => SweetenScaling::Linear,
                                             SweetenScaling::Linear => SweetenScaling::Clamp,
                                         };
-                                        ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                                        ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
                                     }
                                     Focus::SweetenMeantone => {
                                         ui_state.sweeten_meantone = !ui_state.sweeten_meantone;
-                                        ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                                        ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
+                                    }
+                                    Focus::SweetenOddLimit => {
+                                        ui_state.is_editing_sweeten_odd_limit = true;
                                     }
                                     Focus::SweetenInputMode => {
                                         ui_state.sweeten_input_mode = match ui_state.sweeten_input_mode {
+                                            EdostepInputMode::GuitarGrid => EdostepInputMode::Linear41,
                                             EdostepInputMode::Linear41 => EdostepInputMode::QuantizeCurrentTuning,
                                             EdostepInputMode::QuantizeCurrentTuning => EdostepInputMode::KiteGuitar,
                                             EdostepInputMode::KiteGuitar => EdostepInputMode::QuarterFifth,
-                                            EdostepInputMode::QuarterFifth => EdostepInputMode::Linear41,
+                                            EdostepInputMode::QuarterFifth => EdostepInputMode::GuitarGrid,
                                         };
-                                        ui_state.apply_sweetener_change(state_mutex.clone(), true);
+                                        ui_state.apply_sweetener_change(state_mutex.clone(), true, false);
                                     }
                                     Focus::SweetenLookbackMs => {
                                         ui_state.is_editing_sweeten_lookback = true;
@@ -1185,11 +1366,22 @@ pub fn run_tui(
                             }
                             KeyCode::Char('+') | KeyCode::Char('=') if ui_state.focus == Focus::SweetenStrength => {
                                 ui_state.sweeten_strength = ui_state.sweeten_strength.saturating_add(5).min(100);
-                                ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                                ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
                             }
                             KeyCode::Char('-') if ui_state.focus == Focus::SweetenStrength => {
                                 ui_state.sweeten_strength = ui_state.sweeten_strength.saturating_sub(5);
-                                ui_state.apply_sweetener_change(state_mutex.clone(), false);
+                                ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
+                            }
+                            KeyCode::Char('+') | KeyCode::Char('=') if ui_state.focus == Focus::SweetenOddLimit => {
+                                ui_state.sweeten_odd_limit =
+                                    sanitize_odd_limit(ui_state.sweeten_odd_limit.saturating_add(2))
+                                        .min(MAX_ODD_LIMIT);
+                                ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
+                            }
+                            KeyCode::Char('-') if ui_state.focus == Focus::SweetenOddLimit => {
+                                ui_state.sweeten_odd_limit =
+                                    sanitize_odd_limit(ui_state.sweeten_odd_limit.saturating_sub(2).max(MIN_ODD_LIMIT));
+                                ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
                             }
                             KeyCode::Char(c) => { if ui_state.focus == Focus::CommandInput { ui_state.input.push(c); } }
                             KeyCode::Backspace if ui_state.focus == Focus::CommandInput => { ui_state.input.pop(); }

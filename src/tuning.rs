@@ -188,7 +188,7 @@ pub fn apply_sweetened_41_tuning(
     for note in 0..128usize {
         let step_opt = match config.input_mode {
             EdostepInputMode::Linear41 => Some(note as i16 - config.ref_midi as i16),
-            EdostepInputMode::QuantizeCurrentTuning => {
+            EdostepInputMode::QuantizeCurrentTuning | EdostepInputMode::GuitarGrid => {
                 let hz = state.tuning[note];
                 if hz > 0.0 {
                     Some((EDO as f32 * (hz / config.ref_hz).log2()).round() as i16)
@@ -237,6 +237,105 @@ pub fn apply_sweetened_41_tuning(
     state.last_sweeten_summary = "Ready (41-EDO)".to_string();
 
     Ok(summary)
+}
+
+fn compute_edo_grid_mapping(
+    edo: f32,
+    ref_pitch: f32,
+    open_strings: &[String; 8],
+    horiz_steps: &[String],
+    capo: i32,
+    octave: i32,
+) -> Result<([f32; 128], [Option<i16>; 128]), String> {
+    if ref_pitch <= 0.0 || !ref_pitch.is_finite() {
+        return Err("Ref Pitch must be a positive finite number".into());
+    }
+    let mut parsed_open = [0i32; 8];
+    for i in 0..8 {
+        parsed_open[i] = open_strings[i]
+            .parse()
+            .map_err(|_| format!("Invalid Open String {}", i + 1))?;
+    }
+
+    let mut parsed_horiz = Vec::new();
+    for h in horiz_steps {
+        parsed_horiz.push(h.parse::<i32>().map_err(|_| "Invalid Horiz Step")?);
+    }
+    if parsed_horiz.is_empty() {
+        return Err("No horizontal steps provided".into());
+    }
+
+    let calc_horiz_offset = |fret: i32| -> i32 {
+        let mut offset = 0;
+        if fret > 0 {
+            for i in 0..fret {
+                offset += parsed_horiz[i as usize % parsed_horiz.len()];
+            }
+        } else if fret < 0 {
+            for i in fret..0 {
+                offset -= parsed_horiz[i.rem_euclid(parsed_horiz.len() as i32) as usize];
+            }
+        }
+        offset
+    };
+
+    let mut new_tuning = [0.0_f32; 128];
+    let mut new_steps = [None; 128];
+    for (row, &open_step) in parsed_open.iter().enumerate() {
+        for col in 0..9i32 {
+            let midi_note = (row as i32) * 16 + col;
+            if midi_note < 128 {
+                let h_offset = calc_horiz_offset(col + capo);
+                let total_edo_steps = open_step + h_offset + (octave * edo as i32);
+                new_steps[midi_note as usize] = Some(total_edo_steps as i16);
+                new_tuning[midi_note as usize] =
+                    ref_pitch * 2.0_f32.powf(total_edo_steps as f32 / edo);
+            }
+        }
+    }
+    Ok((new_tuning, new_steps))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_sweetened_41_grid_tuning(
+    state_mutex: Arc<Mutex<MidiState>>,
+    mut config: SweetenerConfig,
+    ref_pitch_str: &str,
+    open_strings: &[String; 8],
+    horiz_steps: &[String],
+    capo_str: &str,
+    octave_str: &str,
+) -> Result<String, String> {
+    let ref_pitch: f32 = ref_pitch_str.parse().map_err(|_| "Invalid Ref Pitch")?;
+    let capo: i32 = capo_str.parse().map_err(|_| "Invalid Capo")?;
+    let octave: i32 = octave_str.parse().map_err(|_| "Invalid Octave")?;
+
+    let (new_tuning, new_note_to_edostep) =
+        compute_edo_grid_mapping(EDO as f32, ref_pitch, open_strings, horiz_steps, capo, octave)?;
+
+    config.input_mode = EdostepInputMode::GuitarGrid;
+    config.ref_hz = ref_pitch;
+
+    let mut state = state_mutex.lock().unwrap();
+    let rebuilt = SweetenerTables::new(config.odd_limit);
+    if state.sweetener_tables.odd_limit() != rebuilt.odd_limit() {
+        state.sweetener_tables = rebuilt;
+    }
+
+    state.tuning = new_tuning;
+    state.note_to_edostep = new_note_to_edostep;
+    state.sweetener_config = config;
+    state.sweetener_enabled = true;
+    state.class_note_ons = [0; EDO];
+    state.current_class_cents = [0.0; EDO];
+    state.last_note_on_time = None;
+    state.last_note_on_edostep = None;
+    state.last_sweeten_summary = "Ready (41-EDO Grid)".to_string();
+
+    Ok(format!(
+        "Applied Sweetened 41-EDO Guitar Grid (Capo {}, Oct {}, {:.2} Hz)",
+        capo, octave, ref_pitch
+    ))
 }
 
 pub fn apply_equal_division(state_mutex: Arc<Mutex<MidiState>>, divisions_str: &str, interval_str: &str) -> Result<String, String> {
@@ -330,34 +429,8 @@ pub fn apply_grid_tuning(
 
     // --- EDO MODE LOGIC ---
     let edo: f32 = edo_str.parse().map_err(|_| "Invalid EDO")?;
-    let mut parsed_open = [0; 8];
-    for i in 0..8 { 
-        parsed_open[i] = open_strings[i].parse().map_err(|_| format!("Invalid Open String {}", i+1))?; 
-    }
-
-    let mut parsed_horiz = Vec::new();
-    for h in horiz_steps { 
-        parsed_horiz.push(h.parse::<i32>().map_err(|_| "Invalid Horiz Step")?); 
-    }
-    if parsed_horiz.is_empty() { return Err("No horizontal steps provided".into()); }
-
-    let calc_horiz_offset = |fret: i32| -> i32 {
-        let mut offset = 0;
-        if fret > 0 { for i in 0..fret { offset += parsed_horiz[i as usize % parsed_horiz.len()]; } }
-        else if fret < 0 { for i in fret..0 { offset -= parsed_horiz[i.rem_euclid(parsed_horiz.len() as i32) as usize]; } }
-        offset
-    };
-
-    for row in 0..8 {
-        for col in 0..9 {
-            let midi_note = row * 16 + col;
-            if midi_note < 128 {
-                let h_offset = calc_horiz_offset(col + capo);
-                let total_edo_steps = parsed_open[row as usize] + h_offset + (octave * edo as i32);
-                new_tuning[midi_note as usize] = ref_pitch * 2.0_f32.powf(total_edo_steps as f32 / edo);
-            }
-        }
-    }
+    let (new_tuning, _) =
+        compute_edo_grid_mapping(edo, ref_pitch, open_strings, horiz_steps, capo, octave)?;
 
     let mut state = state_mutex.lock().unwrap();
     disable_sweetener(&mut state);
@@ -601,5 +674,42 @@ mod tests {
         apply_sweetened_41_tuning(state.clone(), SweetenerConfig::default()).unwrap();
         assert!(update_tuning(state.clone(), "1"));
         assert!(!state.lock().unwrap().sweetener_enabled);
+    }
+
+    #[test]
+    fn sweetened_41_guitar_grid_maps_edosteps_and_keeps_sweetener_on() {
+        let state = Arc::new(Mutex::new(MidiState::default()));
+        let open = [
+            "13".to_string(),
+            "0".to_string(),
+            "-17".to_string(),
+            "-28".to_string(),
+            "-41".to_string(),
+            "-52".to_string(),
+            "-65".to_string(),
+            "-82".to_string(),
+        ];
+        apply_sweetened_41_grid_tuning(
+            state.clone(),
+            SweetenerConfig::default(),
+            "260.89",
+            &open,
+            &["2".to_string()],
+            "1",
+            "0",
+        )
+        .unwrap();
+
+        let s = state.lock().unwrap();
+        assert!(s.sweetener_enabled);
+        assert_eq!(s.sweetener_config.input_mode, EdostepInputMode::GuitarGrid);
+        // Row 0, Col 0 -> midi 0: open 13 + capo(1)*2 = 15
+        assert_eq!(s.note_to_edostep[0], Some(15));
+        // Row 1, Col 0 -> midi 16: open 0 + capo(1)*2 = 2
+        assert_eq!(s.note_to_edostep[16], Some(2));
+        // Row 1, Col 2 -> midi 18: open 0 + (2+1)*2 = 6
+        assert_eq!(s.note_to_edostep[18], Some(6));
+        let expected_hz = 260.89_f32 * 2.0_f32.powf(15.0 / 41.0);
+        assert!((s.tuning[0] - expected_hz).abs() < 1e-3);
     }
 }

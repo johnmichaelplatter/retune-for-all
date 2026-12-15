@@ -26,6 +26,8 @@ pub enum SweetenScaling {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EdostepInputMode {
+    /// Uses the Guitar Grid panel's open strings, frets, capo, and octave locked to 41-EDO
+    GuitarGrid,
     /// 1 MIDI semitone = 1 step of 41-EDO centered on ref_midi
     Linear41,
     /// Quantizes the current static MidiState::tuning[note] Hz to the nearest 41-EDO step
@@ -128,8 +130,11 @@ const DYAD_RATIOS: [(usize, usize); 20] = [
     (7, 5),   // 20: d5
 ];
 
-fn sanitize_odd_limit(odd_limit: u8) -> u8 {
-    let clamped = odd_limit.clamp(3, 39);
+pub const MIN_ODD_LIMIT: u8 = 1;
+pub const MAX_ODD_LIMIT: u8 = 67;
+
+pub fn sanitize_odd_limit(odd_limit: u8) -> u8 {
+    let clamped = odd_limit.clamp(MIN_ODD_LIMIT, MAX_ODD_LIMIT);
     if clamped.is_multiple_of(2) {
         clamped - 1
     } else {
@@ -719,6 +724,30 @@ mod tests {
         // Also ensure N = 6 works with default 21-odd-limit when no harmonic match exists
         let hex = tables.solve(&[0, 2, 11, 18, 25, 34], &cfg);
         assert!(hex.class_cents.iter().all(|c| c.is_finite()));
+    }
+
+    #[test]
+    fn odd_limit_controls_harmonic_chord_selection() {
+        let cfg = SweetenerConfig::default();
+        // 8:10:13 -> classes [0, 13, 29] requires odd_limit >= 13 for Harmonic series matching
+        let tables_13 = SweetenerTables::new(13);
+        let res_13 = tables_13.solve(&[0, 13, 29], &cfg);
+        assert_eq!(res_13.kind, ChordMatchKind::Harmonic);
+
+        let tables_11 = SweetenerTables::new(11);
+        let res_11 = tables_11.solve(&[0, 13, 29], &cfg);
+        assert_eq!(res_11.kind, ChordMatchKind::TemperedComma);
+        assert_ne!(res_13.class_cents, res_11.class_cents);
+
+        // odd_limit = 1 disables harmonic fallback cleanly; odd_limit = 67 works without panic
+        let tables_1 = SweetenerTables::new(1);
+        assert_eq!(tables_1.odd_limit(), 1);
+        assert_eq!(tables_1.solve(&[0, 13, 29], &cfg).kind, ChordMatchKind::TemperedComma);
+
+        let tables_67 = SweetenerTables::new(67);
+        assert_eq!(tables_67.odd_limit(), 67);
+        let res_67 = tables_67.solve(&[0, 13, 29], &cfg);
+        assert_eq!(res_67.kind, ChordMatchKind::Harmonic);
     }
 
     #[test]
