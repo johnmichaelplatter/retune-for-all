@@ -173,6 +173,8 @@ pub fn parse_interval(token: &str) -> Result<f32, String> {
 
 fn disable_sweetener(state: &mut MidiState) {
     state.sweetener_enabled = false;
+    state.sweetener_latched = false;
+    state.latched_classes.clear();
     state.note_to_edostep = [None; 128];
     state.extra_tunings = [[0.0; 128]; 2];
     state.extra_note_to_edostep = [[None; 128]; 2];
@@ -266,6 +268,8 @@ pub fn apply_sweetened_41_tuning(
     state.extra_note_to_edostep = [steps_2, steps_3];
     state.sweetener_config = config;
     state.sweetener_enabled = true;
+    state.sweetener_latched = false;
+    state.latched_classes.clear();
     state.class_note_ons = [0; EDO];
     state.current_class_cents = [0.0; EDO];
     state.last_note_on_time = None;
@@ -381,6 +385,8 @@ pub fn apply_sweetened_41_grid_tuning(
     state.extra_note_to_edostep = [steps_2, steps_3];
     state.sweetener_config = config;
     state.sweetener_enabled = true;
+    state.sweetener_latched = false;
+    state.latched_classes.clear();
     state.class_note_ons = [0; EDO];
     state.current_class_cents = [0.0; EDO];
     state.last_note_on_time = None;
@@ -623,11 +629,40 @@ mod tests {
 
     #[test]
     fn backwards_compatible_presets_yml_deserialization() {
-        let yaml = include_str!("../presets.yml");
+        let legacy_yaml = r#"
+preset1:
+  input_device: ""
+  output_device: ""
+  output_type: Multi-timbral
+  pb_range: 12
+  channels_out: [1, 2, 3, 4]
+  active: equal_division
+  equal_division:
+    divisions: "12"
+    interval_to_divide: 2/1
+  guitar_grid:
+    is_ji: false
+    edo: "41"
+    ref_midi: "48"
+    ref_hz: "260.89"
+    horiz_step: "2"
+    capo: "0"
+    octave: "0"
+    unequal_frets_on: false
+    unequal_frets: ["2"]
+    open_strings: ["0", "0", "0", "0", "0", "0", "0", "0"]
+  file:
+    scl: ""
+    kbm: ""
+"#;
+        let legacy: PresetsConfig =
+            serde_saphyr::from_str(legacy_yaml).expect("legacy YAML without sweetened_41 should deserialize");
+        assert!(legacy["preset1"].sweetened_41.is_none());
+
+        let current_yaml = include_str!("../presets.yml");
         let parsed: PresetsConfig =
-            serde_saphyr::from_str(yaml).expect("existing presets.yml should deserialize");
-        assert!(parsed.contains_key("preset1"));
-        assert!(parsed["preset1"].sweetened_41.is_none());
+            serde_saphyr::from_str(current_yaml).expect("workspace presets.yml should deserialize");
+        assert!(!parsed.is_empty());
     }
 
     #[test]

@@ -16,7 +16,10 @@ use ratatui::{
 use ratatui_textarea::TextArea;
 use tui_menu::{Menu, MenuItem, MenuState, MenuEvent};
 
-use crate::midi::{MidiState, rebend_active_voices, recompute_sweetening, send_mpe_configuration};
+use crate::midi::{
+    MidiState, rebend_active_voices, recompute_sweetening, send_mpe_configuration,
+    toggle_sweetener_latch,
+};
 use crate::sweetener::{
     CenteringMethod, EdostepInputMode, MAX_ODD_LIMIT, MIN_ODD_LIMIT, SweetenScaling,
     SweetenerConfig, SweetenerTables, sanitize_odd_limit,
@@ -764,9 +767,18 @@ fn render_grid_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiState, 
 
 fn render_sweetener_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiState, area: Rect) {
     let is_active = midi_state.sweetener_enabled;
-    let border_color = if is_active { Color::Cyan } else { Color::Green };
-    let title = if is_active {
-        " Sweetkeys (41 EDO) (Active) "
+    let is_latched = is_active && midi_state.sweetener_latched;
+    let border_color = if is_latched {
+        Color::Magenta
+    } else if is_active {
+        Color::Cyan
+    } else {
+        Color::Green
+    };
+    let title = if is_latched {
+        " Sweetkeys (41 EDO) (LATCHED | l: Unlatch) "
+    } else if is_active {
+        " Sweetkeys (41 EDO) (Active | l: Latch) "
     } else {
         " Sweetkeys (41 EDO) "
     };
@@ -879,7 +891,9 @@ fn render_sweetener_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiSt
         Span::styled(off3_str, focus_style(Focus::SweetenHorzOffset3)),
     ];
 
-    let status_style = if is_active {
+    let status_style = if is_latched {
+        Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)
+    } else if is_active {
         Style::default().fg(Color::Cyan)
     } else {
         Style::default().fg(Color::DarkGray)
@@ -1112,6 +1126,14 @@ pub fn run_tui(
                                     ui_state.active_tuning_mode = "file".to_string();
                                     match crate::tuning::sync_notepad_tuning(state_mutex.clone(), ui_state.scl_textarea.lines(), ui_state.kbm_textarea.lines()) {
                                         Ok(msg) => ui_state.logs.push(format!("Cleared KBM. {}", msg)), Err(e) => ui_state.logs.push(format!("Parse Error: {}", e))
+                                    }
+                                    continue;
+                                }
+                                'l' if ui_state.is_sweeten_active() => {
+                                    let mut s = state_mutex.lock().unwrap();
+                                    match toggle_sweetener_latch(&mut s) {
+                                        Ok(msg) => ui_state.logs.push(msg),
+                                        Err(msg) => ui_state.logs.push(msg),
                                     }
                                     continue;
                                 }

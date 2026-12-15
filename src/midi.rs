@@ -32,6 +32,8 @@ pub struct MidiState {
 
     // Adaptive 41-EDO sweetener state
     pub sweetener_enabled: bool,
+    pub sweetener_latched: bool,
+    pub latched_classes: Vec<u8>,
     pub sweetener_config: SweetenerConfig,
     pub sweetener_tables: SweetenerTables,
     pub note_to_edostep: [Option<i16>; 128],
@@ -68,6 +70,8 @@ impl Default for MidiState {
             input_pitch_bend: 8192,
             is_mpe: false,
             sweetener_enabled: false,
+            sweetener_latched: false,
+            latched_classes: Vec::new(),
             sweetener_config,
             sweetener_tables,
             note_to_edostep: [None; 128],
@@ -158,8 +162,23 @@ fn compute_voice_pitch_bend(voice: &ActiveVoice, state: &MidiState) -> u16 {
     )
 }
 
-/// Recompute per-class sweetening offsets from the currently active 41-EDO pitch classes.
+/// Recompute per-class sweetening offsets from the currently active 41-EDO pitch classes
+/// (or from `latched_classes` while tuning latch is engaged).
 pub fn recompute_sweetening(state: &mut MidiState) {
+    if state.sweetener_latched {
+        if state.latched_classes.is_empty() {
+            state.current_class_cents = [0.0; EDO];
+            state.last_sweeten_summary = "LATCHED (41-EDO)".to_string();
+            return;
+        }
+        let res = state
+            .sweetener_tables
+            .solve(&state.latched_classes, &state.sweetener_config);
+        state.current_class_cents = res.class_cents;
+        state.last_sweeten_summary = format!("LATCHED: {}", res.summary);
+        return;
+    }
+
     let mut active_classes = Vec::new();
     for (class, &count) in state.class_note_ons.iter().enumerate() {
         if count > 0 {
@@ -176,6 +195,39 @@ pub fn recompute_sweetening(state: &mut MidiState) {
         .solve(&active_classes, &state.sweetener_config);
     state.current_class_cents = res.class_cents;
     state.last_sweeten_summary = res.summary;
+}
+
+/// Toggle tuning latch for Sweetkeys (41-EDO).
+/// Latching freezes sweetening to the chord currently being held; unlatching resumes adaptive mode.
+pub fn toggle_sweetener_latch(state: &mut MidiState) -> Result<String, String> {
+    if !state.sweetener_enabled {
+        return Err("Sweetkeys (41 EDO) is not active.".into());
+    }
+    if state.sweetener_latched {
+        state.sweetener_latched = false;
+        state.latched_classes.clear();
+        recompute_sweetening(state);
+        rebend_active_voices(state);
+        Ok("Sweetkeys tuning unlatched (normal adaptive mode).".to_string())
+    } else {
+        let active: Vec<u8> = state
+            .class_note_ons
+            .iter()
+            .enumerate()
+            .filter_map(|(c, &count)| (count > 0).then_some(c as u8))
+            .collect();
+        if active.is_empty() {
+            return Err("Hold a chord before pressing 'l' to latch tuning.".into());
+        }
+        state.latched_classes = active;
+        state.sweetener_latched = true;
+        recompute_sweetening(state);
+        rebend_active_voices(state);
+        Ok(format!(
+            "Sweetkeys tuning latched ({}).",
+            state.last_sweeten_summary
+        ))
+    }
 }
 
 /// Broadcast updated pitch-bend messages to all currently sounding voices across all inputs.
@@ -220,7 +272,7 @@ pub fn release_input_voices(input_idx: usize, state: &mut MidiState) {
     for &(chan, sent_note) in &released[..count] {
         send_midi(state, &[0x80 | chan, sent_note, 0]);
     }
-    if count > 0 && state.sweetener_enabled {
+    if count > 0 && state.sweetener_enabled && !state.sweetener_latched {
         recompute_sweetening(state);
         rebend_active_voices(state);
     }
@@ -294,8 +346,10 @@ fn handle_note_on(input_idx: usize, message: &[u8], state: &mut MidiState, is_mp
         state.class_note_ons[class] = state.class_note_ons[class].saturating_add(1);
         state.last_note_on_time = Some(Instant::now());
         state.last_note_on_edostep = Some(step);
-        recompute_sweetening(state);
-        rebend_active_voices(state);
+        if !state.sweetener_latched {
+            recompute_sweetening(state);
+            rebend_active_voices(state);
+        }
     }
 
     let voice = ActiveVoice {
@@ -337,15 +391,17 @@ fn handle_note_off(input_idx: usize, message: &[u8], state: &mut MidiState) {
     {
         let class = step.rem_euclid(EDO as i16) as usize;
         state.class_note_ons[class] = state.class_note_ons[class].saturating_sub(1);
-        if state.class_note_ons.iter().all(|&c| c == 0) {
-            state.current_class_cents = [0.0; EDO];
-            state.last_sweeten_summary = "Ready (41-EDO)".to_string();
-        } else if let Some(last_on) = state.last_note_on_time
-            && last_on.elapsed() <= Duration::from_millis(state.sweetener_config.lookback_ms)
-            && state.last_note_on_edostep != Some(step)
-        {
-            recompute_sweetening(state);
-            rebend_active_voices(state);
+        if !state.sweetener_latched {
+            if state.class_note_ons.iter().all(|&c| c == 0) {
+                state.current_class_cents = [0.0; EDO];
+                state.last_sweeten_summary = "Ready (41-EDO)".to_string();
+            } else if let Some(last_on) = state.last_note_on_time
+                && last_on.elapsed() <= Duration::from_millis(state.sweetener_config.lookback_ms)
+                && state.last_note_on_edostep != Some(step)
+            {
+                recompute_sweetening(state);
+                rebend_active_voices(state);
+            }
         }
     }
 }
@@ -572,5 +628,61 @@ mod tests {
             .filter(|m| (m[0] & 0xF0) == 0xE0)
             .collect();
         assert_eq!(pb_msgs.len(), 3);
+    }
+
+    #[test]
+    fn sweetener_latch_freezes_tuning_until_unlatched() {
+        let mut state = setup_41edo_state(true);
+
+        // Cannot latch when no chord is pressed
+        assert!(toggle_sweetener_latch(&mut state).is_err());
+
+        // Hold 4:5:6:7 chord: classes [0, 13, 24, 33] -> notes 69, 82, 93, 102
+        process_midi(&[0x90, 69, 100], &mut state);
+        process_midi(&[0x90, 82, 100], &mut state);
+        process_midi(&[0x90, 93, 100], &mut state);
+        process_midi(&[0x90, 102, 100], &mut state);
+        let latched_cents = state.current_class_cents;
+
+        // Press 'l' to latch
+        assert!(toggle_sweetener_latch(&mut state).is_ok());
+        assert!(state.sweetener_latched);
+        assert!(state.last_sweeten_summary.starts_with("LATCHED:"));
+
+        // Release the entire chord -> latched cents must remain intact
+        for n in [69u8, 82, 93, 102] {
+            process_midi(&[0x80, n, 0], &mut state);
+        }
+        assert_eq!(state.current_class_cents, latched_cents);
+
+        // Play class 13 across 3 different octaves: step -28 (note 41), step 13 (note 82), step 54 (note 123)
+        // All 3 octaves must receive the exact same latched cent offset for pitch class 13
+        for note in [41u8, 82, 123] {
+            state.test_out_log.clear();
+            process_midi(&[0x90, note, 100], &mut state);
+            assert_eq!(state.current_class_cents, latched_cents);
+            let voice = state.note_to_channel[0][note as usize].unwrap();
+            let pb = state
+                .test_out_log
+                .iter()
+                .find(|m| (m[0] & 0xF0) == 0xE0)
+                .unwrap();
+            let expected_pb = calculate_pitch_bend(
+                voice.base_semitone_diff + latched_cents[13] / 100.0,
+                48,
+            );
+            assert_eq!(decode_pb(pb), expected_pb);
+        }
+
+        // Play an unlatched pitch class (e.g. step 7 -> note 76) -> does not disturb latched cents
+        process_midi(&[0x90, 76, 100], &mut state);
+        assert_eq!(state.current_class_cents, latched_cents);
+        assert_eq!(state.current_class_cents[7], 0.0);
+
+        // Press 'l' again -> unlatches and re-solves currently held notes [7, 13]
+        assert!(toggle_sweetener_latch(&mut state).is_ok());
+        assert!(!state.sweetener_latched);
+        assert!(!state.last_sweeten_summary.starts_with("LATCHED:"));
+        assert_ne!(state.current_class_cents, latched_cents);
     }
 }
