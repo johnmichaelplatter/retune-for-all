@@ -11,7 +11,9 @@ use crossterm::{execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlte
 use ratatui::{backend::CrosstermBackend, Terminal};
 use ratatui::widgets::{Block, Borders}; // Added for default text area block formatting
 
-use midi::{MidiState, process_midi, send_mpe_configuration};
+use midi::{
+    MidiState, NUM_INPUTS, process_midi_from_input, release_input_voices, send_mpe_configuration,
+};
 use ui::{UiState, UiAction, run_tui};
 use tuning::update_tuning;
 
@@ -36,21 +38,60 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 let mut ui_state = UiState::default();
 
-    let mut active_in_conn = None;
+    let mut active_in_conns: [Option<midir::MidiInputConnection<()>>; NUM_INPUTS] = [None, None, None];
 
     loop {
-        let midi_in = MidiInput::new("Poly Router Input")?;
+        let port_scanner = MidiInput::new("Poly Router Input Scan")?;
         let midi_out = MidiOutput::new("Poly Router Output")?;
-        
-        ui_state.in_ports = midi_in.ports().iter().map(|p| midi_in.port_name(p).unwrap_or_default()).collect();
-        ui_state.out_ports = midi_out.ports().iter().map(|p| midi_out.port_name(p).unwrap_or_default()).collect();
 
-        if active_in_conn.is_none() && !ui_state.in_ports.is_empty() && ui_state.selected_in < ui_state.in_ports.len() {
-            let port = &midi_in.ports()[ui_state.selected_in];
-            let state_for_callback = state.clone();
-            active_in_conn = Some(midi_in.connect(port, "router-in", move |_, message, _| {
-                process_midi(message, &mut state_for_callback.lock().unwrap());
-            }, ())?);
+        ui_state.in_ports = port_scanner
+            .ports()
+            .iter()
+            .map(|p| port_scanner.port_name(p).unwrap_or_default())
+            .collect();
+        ui_state.out_ports = midi_out
+            .ports()
+            .iter()
+            .map(|p| midi_out.port_name(p).unwrap_or_default())
+            .collect();
+
+        let selected_inputs: [Option<usize>; NUM_INPUTS] = [
+            if !ui_state.in_ports.is_empty() && ui_state.selected_in < ui_state.in_ports.len() {
+                Some(ui_state.selected_in)
+            } else {
+                None
+            },
+            ui_state
+                .selected_in_2
+                .filter(|&idx| idx < ui_state.in_ports.len()),
+            ui_state
+                .selected_in_3
+                .filter(|&idx| idx < ui_state.in_ports.len()),
+        ];
+
+        for (slot, port_opt) in selected_inputs.iter().enumerate() {
+            if active_in_conns[slot].is_none()
+                && let Some(port_idx) = *port_opt
+            {
+                let midi_in = MidiInput::new(&format!("Poly Router Input {}", slot + 1))?;
+                let ports = midi_in.ports();
+                if let Some(port) = ports.get(port_idx) {
+                    let state_for_callback = state.clone();
+                    let conn_name = format!("router-in-{}", slot + 1);
+                    active_in_conns[slot] = Some(midi_in.connect(
+                        port,
+                        &conn_name,
+                        move |_, message, _| {
+                            process_midi_from_input(
+                                slot,
+                                message,
+                                &mut state_for_callback.lock().unwrap(),
+                            );
+                        },
+                        (),
+                    )?);
+                }
+            }
         }
 
         if state.lock().unwrap().out_conn.is_none() && !ui_state.out_ports.is_empty() && ui_state.selected_out < ui_state.out_ports.len() {
@@ -65,19 +106,33 @@ let mut ui_state = UiState::default();
 
         match action {
             UiAction::Quit => break,
-            UiAction::ChangeInput(idx) => { 
-                ui_state.selected_in = idx; 
-                active_in_conn = None; 
+            UiAction::ChangeInput(idx) => {
+                release_input_voices(0, &mut state.lock().unwrap());
+                ui_state.selected_in = idx;
+                active_in_conns[0] = None;
             }
-            UiAction::ChangeOutput(idx) => { 
-                ui_state.selected_out = idx; 
-                state.lock().unwrap().out_conn = None; 
+            UiAction::ChangeExtraInput(slot, port_opt) => {
+                if slot > 0 && slot < NUM_INPUTS {
+                    release_input_voices(slot, &mut state.lock().unwrap());
+                    if slot == 1 {
+                        ui_state.selected_in_2 = port_opt;
+                    } else if slot == 2 {
+                        ui_state.selected_in_3 = port_opt;
+                    }
+                    active_in_conns[slot] = None;
+                }
             }
-            UiAction::ChangeBoth(in_idx, out_idx) => {
-                ui_state.selected_in = in_idx;
-                ui_state.selected_out = out_idx;
-                active_in_conn = None;
+            UiAction::ChangeOutput(idx) => {
+                ui_state.selected_out = idx;
                 state.lock().unwrap().out_conn = None;
+            }
+            UiAction::RefreshConnections => {
+                let mut s = state.lock().unwrap();
+                for (slot, conn) in active_in_conns.iter_mut().enumerate() {
+                    release_input_voices(slot, &mut s);
+                    *conn = None;
+                }
+                s.out_conn = None;
             }
         }
     }

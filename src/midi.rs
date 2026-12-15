@@ -4,6 +4,7 @@ use midir::MidiOutputConnection;
 
 use crate::sweetener::{EDO, SweetenerConfig, SweetenerTables};
 
+pub const NUM_INPUTS: usize = 3;
 const WHEEL_RANGE_SEMITONES: f32 = 1.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -16,12 +17,13 @@ pub struct ActiveVoice {
 
 pub struct MidiState {
     pub out_conn: Option<MidiOutputConnection>,
-    pub note_to_channel: [Option<ActiveVoice>; 128],
+    pub note_to_channel: [[Option<ActiveVoice>; 128]; NUM_INPUTS],
     pub channel_busy: Vec<bool>,
     pub channel_enabled: [bool; 16], // Tracks user-toggled active channels
     pub last_allocated: u8,
 
     pub tuning: [f32; 128],
+    pub extra_tunings: [[f32; 128]; NUM_INPUTS - 1],
     pub pitch_bend_range: u8,
     pub synth_pitch_center: f32,
     pub synth_ref_note: u8,
@@ -33,6 +35,7 @@ pub struct MidiState {
     pub sweetener_config: SweetenerConfig,
     pub sweetener_tables: SweetenerTables,
     pub note_to_edostep: [Option<i16>; 128],
+    pub extra_note_to_edostep: [[Option<i16>; 128]; NUM_INPUTS - 1],
     pub class_note_ons: [u8; EDO],
     pub current_class_cents: [f32; EDO],
     pub last_note_on_time: Option<Instant>,
@@ -53,11 +56,12 @@ impl Default for MidiState {
         let sweetener_tables = SweetenerTables::new(sweetener_config.odd_limit);
         Self {
             out_conn: None,
-            note_to_channel: [None; 128],
+            note_to_channel: [[None; 128]; NUM_INPUTS],
             channel_busy: vec![false; 16],
             channel_enabled: [true; 16],
             last_allocated: 0,
             tuning: [0.0; 128],
+            extra_tunings: [[0.0; 128]; NUM_INPUTS - 1],
             pitch_bend_range: 12,
             synth_pitch_center: 440.0,
             synth_ref_note: 69,
@@ -67,6 +71,7 @@ impl Default for MidiState {
             sweetener_config,
             sweetener_tables,
             note_to_edostep: [None; 128],
+            extra_note_to_edostep: [[None; 128]; NUM_INPUTS - 1],
             class_note_ons: [0; EDO],
             current_class_cents: [0.0; EDO],
             last_note_on_time: None,
@@ -76,6 +81,24 @@ impl Default for MidiState {
             output_flash: [0; 16],
             #[cfg(test)]
             test_out_log: Vec::new(),
+        }
+    }
+}
+
+impl MidiState {
+    fn tuning_for_input(&self, input_idx: usize, note: usize) -> f32 {
+        if input_idx == 0 {
+            self.tuning[note]
+        } else {
+            self.extra_tunings[input_idx - 1][note]
+        }
+    }
+
+    fn edostep_for_input(&self, input_idx: usize, note: usize) -> Option<i16> {
+        if input_idx == 0 {
+            self.note_to_edostep[note]
+        } else {
+            self.extra_note_to_edostep[input_idx - 1][note]
         }
     }
 }
@@ -155,20 +178,51 @@ pub fn recompute_sweetening(state: &mut MidiState) {
     state.last_sweeten_summary = res.summary;
 }
 
-/// Broadcast updated pitch-bend messages to all currently sounding voices.
+/// Broadcast updated pitch-bend messages to all currently sounding voices across all inputs.
 pub fn rebend_active_voices(state: &mut MidiState) {
-    let mut bends = [(0u8, 0u16); 128];
+    let mut bends = [(0u8, 0u16); 128 * NUM_INPUTS];
     let mut count = 0usize;
-    for voice in state.note_to_channel.iter().flatten() {
-        let pb = compute_voice_pitch_bend(voice, state);
-        bends[count] = (voice.chan, pb);
-        count += 1;
+    for voices in &state.note_to_channel {
+        for voice in voices.iter().flatten() {
+            let pb = compute_voice_pitch_bend(voice, state);
+            bends[count] = (voice.chan, pb);
+            count += 1;
+        }
     }
     for &(chan, pb_val) in &bends[..count] {
         send_midi(
             state,
             &[0xE0 | chan, (pb_val & 0x7F) as u8, (pb_val >> 7) as u8],
         );
+    }
+}
+
+/// Release any sounding voices originating from a specific input slot (e.g., on device disconnect/change).
+pub fn release_input_voices(input_idx: usize, state: &mut MidiState) {
+    if input_idx >= NUM_INPUTS {
+        return;
+    }
+    let mut released = [(0u8, 0u8); 128];
+    let mut count = 0usize;
+    for slot in &mut state.note_to_channel[input_idx] {
+        if let Some(voice) = slot.take() {
+            state.channel_busy[voice.chan as usize] = false;
+            if state.sweetener_enabled
+                && let Some(step) = voice.edostep
+            {
+                let class = step.rem_euclid(EDO as i16) as usize;
+                state.class_note_ons[class] = state.class_note_ons[class].saturating_sub(1);
+            }
+            released[count] = (voice.chan, voice.sent_note);
+            count += 1;
+        }
+    }
+    for &(chan, sent_note) in &released[..count] {
+        send_midi(state, &[0x80 | chan, sent_note, 0]);
+    }
+    if count > 0 && state.sweetener_enabled {
+        recompute_sweetening(state);
+        rebend_active_voices(state);
     }
 }
 
@@ -197,12 +251,12 @@ fn allocate_channel(state: &MidiState, is_mpe: bool) -> Option<u8> {
     None
 }
 
-fn handle_note_on(message: &[u8], state: &mut MidiState, is_mpe: bool) {
+fn handle_note_on(input_idx: usize, message: &[u8], state: &mut MidiState, is_mpe: bool) {
     let msg_type = message[0] & 0xF0;
     let input_note = (message[1] & 0x7F) as usize;
 
-    // Release any stale voice already mapped to this input_note to prevent channel/class leaks
-    if let Some(old_voice) = state.note_to_channel[input_note].take() {
+    // Release any stale voice already mapped to this (input_idx, input_note) to prevent channel/class leaks
+    if let Some(old_voice) = state.note_to_channel[input_idx][input_note].take() {
         state.channel_busy[old_voice.chan as usize] = false;
         if state.sweetener_enabled
             && let Some(step) = old_voice.edostep
@@ -213,7 +267,7 @@ fn handle_note_on(message: &[u8], state: &mut MidiState, is_mpe: bool) {
         send_midi(state, &[0x80 | old_voice.chan, old_voice.sent_note, 0]);
     }
 
-    let target_hz = state.tuning[input_note];
+    let target_hz = state.tuning_for_input(input_idx, input_note);
     if target_hz <= 0.0 {
         return;
     }
@@ -228,7 +282,7 @@ fn handle_note_on(message: &[u8], state: &mut MidiState, is_mpe: bool) {
     let base_semitone_diff = exact_note - nearest_note as f32;
 
     let edostep = if state.sweetener_enabled {
-        state.note_to_edostep[input_note]
+        state.edostep_for_input(input_idx, input_note)
     } else {
         None
     };
@@ -253,7 +307,7 @@ fn handle_note_on(message: &[u8], state: &mut MidiState, is_mpe: bool) {
     let pb_val = compute_voice_pitch_bend(&voice, state);
 
     state.channel_busy[chan as usize] = true;
-    state.note_to_channel[input_note] = Some(voice);
+    state.note_to_channel[input_idx][input_note] = Some(voice);
     state.last_allocated = chan;
     state.output_flash[chan as usize] = 5;
 
@@ -268,11 +322,11 @@ fn handle_note_on(message: &[u8], state: &mut MidiState, is_mpe: bool) {
     }
 }
 
-fn handle_note_off(message: &[u8], state: &mut MidiState) {
+fn handle_note_off(input_idx: usize, message: &[u8], state: &mut MidiState) {
     let msg_type = message[0] & 0xF0;
     let input_note = (message[1] & 0x7F) as usize;
 
-    let Some(voice) = state.note_to_channel[input_note].take() else {
+    let Some(voice) = state.note_to_channel[input_idx][input_note].take() else {
         return;
     };
     state.channel_busy[voice.chan as usize] = false;
@@ -296,8 +350,16 @@ fn handle_note_off(message: &[u8], state: &mut MidiState) {
     }
 }
 
+#[allow(dead_code)]
 pub fn process_midi(message: &[u8], state: &mut MidiState) {
-    if message.is_empty() {
+    process_midi_from_input(0, message, state);
+}
+
+pub fn process_midi_from_input(input_idx: usize, message: &[u8], state: &mut MidiState) {
+    if message.is_empty() || input_idx >= NUM_INPUTS {
+        return;
+    }
+    if input_idx > 0 && !state.sweetener_enabled {
         return;
     }
 
@@ -305,22 +367,22 @@ pub fn process_midi(message: &[u8], state: &mut MidiState) {
     state.input_flash = 5;
 
     if state.is_mpe {
-        process_mpe_mode(message, state);
+        process_mpe_mode(input_idx, message, state);
     } else {
-        process_multitimbral_mode(message, state);
+        process_multitimbral_mode(input_idx, message, state);
     }
 }
 
-fn process_mpe_mode(message: &[u8], state: &mut MidiState) {
+fn process_mpe_mode(input_idx: usize, message: &[u8], state: &mut MidiState) {
     let status = message[0];
     let msg_type = status & 0xF0;
 
     if message.len() >= 3 && (msg_type == 0x90 || msg_type == 0x80) {
         let is_note_on = msg_type == 0x90 && message[2] > 0;
         if is_note_on {
-            handle_note_on(message, state, true);
+            handle_note_on(input_idx, message, state, true);
         } else {
-            handle_note_off(message, state);
+            handle_note_off(input_idx, message, state);
         }
     } else if status >= 0xF0 {
         send_midi(state, message);
@@ -332,16 +394,16 @@ fn process_mpe_mode(message: &[u8], state: &mut MidiState) {
     }
 }
 
-fn process_multitimbral_mode(message: &[u8], state: &mut MidiState) {
+fn process_multitimbral_mode(input_idx: usize, message: &[u8], state: &mut MidiState) {
     let status = message[0];
     let msg_type = status & 0xF0;
 
     if message.len() >= 3 && (msg_type == 0x90 || msg_type == 0x80) {
         let is_note_on = msg_type == 0x90 && message[2] > 0;
         if is_note_on {
-            handle_note_on(message, state, false);
+            handle_note_on(input_idx, message, state, false);
         } else {
-            handle_note_off(message, state);
+            handle_note_off(input_idx, message, state);
         }
     } else if msg_type == 0xE0 && message.len() >= 3 {
         let pb_in = (message[1] as u16) | ((message[2] as u16) << 7);
@@ -395,7 +457,7 @@ mod tests {
 
         // Play root (step 0 -> note 69)
         process_midi(&[0x90, 69, 100], &mut state);
-        let v1 = state.note_to_channel[69].unwrap();
+        let v1 = state.note_to_channel[0][69].unwrap();
         assert!((v1.base_semitone_diff - 0.0).abs() < 1e-4);
         assert_eq!(state.class_note_ons[0], 1);
 
@@ -454,7 +516,7 @@ mod tests {
         process_midi(&[0x90, 93, 100], &mut state);
         process_midi(&[0x90, 102, 100], &mut state);
 
-        let v_root = state.note_to_channel[69].unwrap();
+        let v_root = state.note_to_channel[0][69].unwrap();
         let sweet_semis = state.current_class_cents[0] / 100.0;
 
         // Send +100% pitch bend wheel (16383 -> +1.0 semitone)
@@ -470,5 +532,45 @@ mod tests {
             12,
         );
         assert_eq!(decode_pb(root_pb), expected_pb);
+    }
+
+    #[test]
+    fn multi_input_chords_sweeten_together_without_note_collision() {
+        let mut state = setup_41edo_state(true);
+        // Simulate 3 grids sending the EXACT same raw MIDI note (note 16) with different 41-EDO steps:
+        // Input 0: step 0 (root 4), Input 1: step 13 (5/4), Input 2: step 24 (3/2)
+        state.note_to_edostep[16] = Some(0);
+        state.tuning[16] = 440.0;
+        state.extra_note_to_edostep[0][16] = Some(13);
+        state.extra_tunings[0][16] = 440.0 * 2.0_f32.powf(13.0 / 41.0);
+        state.extra_note_to_edostep[1][16] = Some(24);
+        state.extra_tunings[1][16] = 440.0 * 2.0_f32.powf(24.0 / 41.0);
+
+        process_midi_from_input(0, &[0x90, 16, 100], &mut state);
+        process_midi_from_input(1, &[0x90, 16, 100], &mut state);
+        state.test_out_log.clear();
+        process_midi_from_input(2, &[0x90, 16, 100], &mut state);
+
+        // All 3 notes coexist on separate channels with no collision
+        let v0 = state.note_to_channel[0][16].unwrap();
+        let v1 = state.note_to_channel[1][16].unwrap();
+        let v2 = state.note_to_channel[2][16].unwrap();
+        assert_ne!(v0.chan, v1.chan);
+        assert_ne!(v1.chan, v2.chan);
+        assert_ne!(v0.chan, v2.chan);
+
+        // All 3 pitch classes active and sweetened as a major triad (PureDyadic)
+        assert_eq!(state.class_note_ons[0], 1);
+        assert_eq!(state.class_note_ons[13], 1);
+        assert_eq!(state.class_note_ons[24], 1);
+        assert!(state.last_sweeten_summary.starts_with("Pure Dyadic"));
+
+        // Input 0 and Input 1 voices were both rebent when Input 2 arrived, plus Input 2's initial bend
+        let pb_msgs: Vec<&Vec<u8>> = state
+            .test_out_log
+            .iter()
+            .filter(|m| (m[0] & 0xF0) == 0xE0)
+            .collect();
+        assert_eq!(pb_msgs.len(), 3);
     }
 }

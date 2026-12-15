@@ -1,8 +1,8 @@
 preset1:
-  input_device: ""
-  output_device: ""
-  output_type: Multi-timbral
-  pb_range: 12
+  input_device: Launchpad S
+  output_device: IAC Driver Bus 1
+  output_type: MPE
+  pb_range: 5
   channels_out:
   - 1
   - 2
@@ -20,7 +20,7 @@ preset1:
   - 14
   - 15
   - 16
-  active: equal_division
+  active: sweetened_41
   equal_division:
     divisions: "12"
     interval_to_divide: 2/1
@@ -87,6 +87,20 @@ preset1:
       !Formal Octave:
       12 
       !Mapping list:
+  sweetened_41:
+    strength: 1.0
+    centering: MinMax
+    scaling: Clamp
+    temper_meantone: true
+    odd_limit: 21
+    lookback_ms: 100
+    input_mode: GuitarGrid
+    ref_midi: 69
+    ref_hz: 440.0
+    input_device_2: ""
+    input_device_3: ""
+    horz_offset_2: 9
+    horz_offset_3: 18
 preset7:
   input_device: CASIO USB-MIDI
   output_device: CASIO USB-MIDI
@@ -175,3 +189,4 @@ preset7:
       !Formal Octave:
       12 
       !Mapping list:
+  sweetened_41: null

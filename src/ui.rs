@@ -22,13 +22,16 @@ use crate::sweetener::{
     SweetenerConfig, SweetenerTables, sanitize_odd_limit,
 };
 use crate::tuning::{
-    Preset, PresetSweetened41, PresetsConfig, apply_equal_division, apply_grid_tuning,
-    apply_sweetened_41_grid_tuning, apply_sweetened_41_tuning, prompt_input, update_tuning,
+    DEFAULT_HORZ_OFFSET_2, DEFAULT_HORZ_OFFSET_3, Preset, PresetSweetened41, PresetsConfig,
+    apply_equal_division, apply_grid_tuning, apply_sweetened_41_grid_tuning,
+    apply_sweetened_41_tuning, prompt_input, update_tuning,
 };
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuAction {
     SelectInput(usize),
+    SelectInput2(Option<usize>),
+    SelectInput3(Option<usize>),
     SelectOutput(usize),
 }
 
@@ -40,6 +43,7 @@ pub enum Focus {
     GridUnequalToggle, GridUnequal(usize), GridOpen(usize),
     SweetenToggle, SweetenStrength, SweetenCentering, SweetenScaling,
     SweetenMeantone, SweetenOddLimit, SweetenInputMode, SweetenLookbackMs,
+    SweetenInput2, SweetenHorzOffset2, SweetenInput3, SweetenHorzOffset3,
     CommandInput, Notepad,
 }
 
@@ -75,6 +79,8 @@ pub struct UiState {
     pub in_ports: Vec<String>,
     pub out_ports: Vec<String>,
     pub selected_in: usize,
+    pub selected_in_2: Option<usize>,
+    pub selected_in_3: Option<usize>,
     pub selected_out: usize,
     pub input: String,
     pub logs: Vec<String>,
@@ -100,6 +106,12 @@ pub struct UiState {
     pub clear_sweeten_lookback: bool,
     pub sweeten_odd_limit: u8,
     pub is_editing_sweeten_odd_limit: bool,
+    pub sweeten_horz_offset_2: String,
+    pub is_editing_sweeten_offset_2: bool,
+    pub clear_sweeten_offset_2: bool,
+    pub sweeten_horz_offset_3: String,
+    pub is_editing_sweeten_offset_3: bool,
+    pub clear_sweeten_offset_3: bool,
     pub sweeten_ref_midi: u8,
     pub sweeten_ref_hz: f32,
 }
@@ -150,6 +162,8 @@ impl Default for UiState {
             in_ports: vec![],
             out_ports: vec![],
             selected_in: 0,
+            selected_in_2: None,
+            selected_in_3: None,
             selected_out: 0,
             input: String::new(),
             logs: vec!["Welcome to Retune for All!".into(), "Navigate to Settings with Arrow Keys to Configure.".into()],            
@@ -174,6 +188,12 @@ impl Default for UiState {
             clear_sweeten_lookback: false,
             sweeten_odd_limit: 21,
             is_editing_sweeten_odd_limit: false,
+            sweeten_horz_offset_2: DEFAULT_HORZ_OFFSET_2.to_string(),
+            is_editing_sweeten_offset_2: false,
+            clear_sweeten_offset_2: false,
+            sweeten_horz_offset_3: DEFAULT_HORZ_OFFSET_3.to_string(),
+            is_editing_sweeten_offset_3: false,
+            clear_sweeten_offset_3: false,
             sweeten_ref_midi: 69,
             sweeten_ref_hz: 440.0,
         }
@@ -199,6 +219,19 @@ impl UiState {
         }
     }
 
+    pub fn extra_horz_offsets(&self) -> [i32; 2] {
+        [
+            self.sweeten_horz_offset_2
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(DEFAULT_HORZ_OFFSET_2),
+            self.sweeten_horz_offset_3
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(DEFAULT_HORZ_OFFSET_3),
+        ]
+    }
+
     fn apply_current_grid(&mut self, state_mutex: Arc<Mutex<MidiState>>) {
         let horiz = if self.grid_unequal_toggle {
             self.grid_unequal.to_vec()
@@ -208,6 +241,7 @@ impl UiState {
         if self.is_sweeten_active() {
             self.sweeten_input_mode = EdostepInputMode::GuitarGrid;
             let cfg = self.build_sweetener_config();
+            let offsets = self.extra_horz_offsets();
             match apply_sweetened_41_grid_tuning(
                 state_mutex,
                 cfg,
@@ -216,6 +250,7 @@ impl UiState {
                 &horiz,
                 &self.grid_capo,
                 &self.grid_octave,
+                offsets,
             ) {
                 Ok(msg) => self.logs.push(msg),
                 Err(e) => self.logs.push(format!("Grid Error: {}", e)),
@@ -272,9 +307,10 @@ impl UiState {
             self.apply_current_grid(state_mutex);
         } else {
             let cfg = self.build_sweetener_config();
-            match apply_sweetened_41_tuning(state_mutex, cfg) {
+            let offsets = self.extra_horz_offsets();
+            match apply_sweetened_41_tuning(state_mutex, cfg, offsets) {
                 Ok(msg) => self.logs.push(msg),
-                Err(e) => self.logs.push(format!("Sweetened 41-EDO Error: {}", e)),
+                Err(e) => self.logs.push(format!("Sweetkeys (41 EDO) Error: {}", e)),
             }
         }
     }
@@ -300,6 +336,8 @@ impl UiState {
             self.scl_textarea = TextArea::new(preset.file.scl.lines().map(|s| s.to_string()).collect());
             self.kbm_textarea = TextArea::new(preset.file.kbm.lines().map(|s| s.to_string()).collect());
 
+            let mut conn_changed = false;
+
             if let Some(ref s41) = preset.sweetened_41 {
                 self.sweeten_strength = (s41.strength.clamp(0.0, 1.0) * 100.0).round() as u8;
                 self.sweeten_centering = s41.centering;
@@ -310,22 +348,42 @@ impl UiState {
                 self.sweeten_odd_limit = sanitize_odd_limit(s41.odd_limit);
                 self.sweeten_ref_midi = s41.ref_midi;
                 self.sweeten_ref_hz = s41.ref_hz;
-            }
-            
-            let mut in_changed = false;
-            let mut out_changed = false;
+                self.sweeten_horz_offset_2 = s41.horz_offset_2.to_string();
+                self.sweeten_horz_offset_3 = s41.horz_offset_3.to_string();
 
-            if let Some(idx) = self.in_ports.iter().position(|p| p.contains(&preset.input_device))
+                let new_in_2 = if s41.input_device_2.is_empty() {
+                    None
+                } else {
+                    self.in_ports.iter().position(|p| p.contains(&s41.input_device_2))
+                };
+                if self.selected_in_2 != new_in_2 {
+                    self.selected_in_2 = new_in_2;
+                    conn_changed = true;
+                }
+                let new_in_3 = if s41.input_device_3.is_empty() {
+                    None
+                } else {
+                    self.in_ports.iter().position(|p| p.contains(&s41.input_device_3))
+                };
+                if self.selected_in_3 != new_in_3 {
+                    self.selected_in_3 = new_in_3;
+                    conn_changed = true;
+                }
+            }
+
+            if !preset.input_device.is_empty()
+                && let Some(idx) = self.in_ports.iter().position(|p| p.contains(&preset.input_device))
                 && self.selected_in != idx
             {
                 self.selected_in = idx;
-                in_changed = true;
+                conn_changed = true;
             }
-            if let Some(idx) = self.out_ports.iter().position(|p| p.contains(&preset.output_device))
+            if !preset.output_device.is_empty()
+                && let Some(idx) = self.out_ports.iter().position(|p| p.contains(&preset.output_device))
                 && self.selected_out != idx
             {
                 self.selected_out = idx;
-                out_changed = true;
+                conn_changed = true;
             }
 
             let mut s = state_mutex.lock().unwrap();
@@ -343,19 +401,20 @@ impl UiState {
                 }
                 "file" => { let _ = crate::tuning::sync_notepad_tuning(state_mutex.clone(), self.scl_textarea.lines(), self.kbm_textarea.lines()); }
                 "sweetened_41" => {
+                    let offsets = self.extra_horz_offsets();
                     if self.sweeten_input_mode == EdostepInputMode::GuitarGrid {
                         let horiz = if self.grid_unequal_toggle { self.grid_unequal.to_vec() } else { vec![self.grid_horiz.clone()] };
-                        let _ = apply_sweetened_41_grid_tuning(state_mutex.clone(), self.build_sweetener_config(), &self.grid_ref_pitch, &self.grid_open, &horiz, &self.grid_capo, &self.grid_octave);
+                        let _ = apply_sweetened_41_grid_tuning(state_mutex.clone(), self.build_sweetener_config(), &self.grid_ref_pitch, &self.grid_open, &horiz, &self.grid_capo, &self.grid_octave, offsets);
                     } else {
-                        let _ = apply_sweetened_41_tuning(state_mutex.clone(), self.build_sweetener_config());
+                        let _ = apply_sweetened_41_tuning(state_mutex.clone(), self.build_sweetener_config(), offsets);
                     }
                 }
                 _ => {}
             }
             self.logs.push(format!("Loaded {}", preset_key));
             
-            if in_changed || out_changed {
-                return Some(UiAction::ChangeBoth(self.selected_in, self.selected_out));
+            if conn_changed {
+                return Some(UiAction::RefreshConnections);
             }
         } else {
             self.logs.push(format!("{} not found.", preset_key));
@@ -368,6 +427,21 @@ impl UiState {
         let mut channels_out = Vec::new();
         for i in 0..16 { if s.channel_enabled[i] { channels_out.push(i + 1); } }
         
+        let offsets = self.extra_horz_offsets();
+        let mut s41_preset = PresetSweetened41::from(self.build_sweetener_config());
+        s41_preset.input_device_2 = self
+            .selected_in_2
+            .and_then(|idx| self.in_ports.get(idx))
+            .cloned()
+            .unwrap_or_default();
+        s41_preset.input_device_3 = self
+            .selected_in_3
+            .and_then(|idx| self.in_ports.get(idx))
+            .cloned()
+            .unwrap_or_default();
+        s41_preset.horz_offset_2 = offsets[0];
+        s41_preset.horz_offset_3 = offsets[1];
+
         let new_preset = Preset {
             input_device: self.in_ports.get(self.selected_in).cloned().unwrap_or_default(),
             output_device: self.out_ports.get(self.selected_out).cloned().unwrap_or_default(),
@@ -383,7 +457,7 @@ impl UiState {
                 unequal_frets: self.grid_unequal.to_vec(), open_strings: self.grid_open.to_vec(),
             },
             file: crate::tuning::PresetFile { scl: self.scl_textarea.lines().join("\n"), kbm: self.kbm_textarea.lines().join("\n") },
-            sweetened_41: Some(PresetSweetened41::from(self.build_sweetener_config())),
+            sweetened_41: Some(s41_preset),
         };
         
         self.presets.insert(preset_key.to_string(), new_preset);
@@ -394,7 +468,13 @@ impl UiState {
     }
 }
 
-pub enum UiAction { Quit, ChangeInput(usize), ChangeOutput(usize), ChangeBoth(usize, usize) }
+pub enum UiAction {
+    Quit,
+    ChangeInput(usize),
+    ChangeExtraInput(usize, Option<usize>),
+    ChangeOutput(usize),
+    RefreshConnections,
+}
 
 pub fn render_labeled(text: &str, hotkey_idx: usize) -> Vec<Span<'_>> {
     let (first, rest) = text.split_at(hotkey_idx);
@@ -438,10 +518,12 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::SweetenToggle => Focus::SweetenStrength,
             Focus::SweetenStrength => Focus::SweetenCentering,
             Focus::SweetenCentering => Focus::SweetenScaling,
-            Focus::SweetenScaling | Focus::SweetenLookbackMs => Focus::Notepad,
+            Focus::SweetenScaling | Focus::SweetenLookbackMs | Focus::SweetenHorzOffset2 | Focus::SweetenHorzOffset3 => Focus::Notepad,
             Focus::SweetenMeantone => Focus::SweetenOddLimit,
             Focus::SweetenOddLimit => Focus::SweetenInputMode,
             Focus::SweetenInputMode => Focus::SweetenLookbackMs,
+            Focus::SweetenInput2 => Focus::SweetenHorzOffset2,
+            Focus::SweetenInput3 => Focus::SweetenHorzOffset3,
             _ => current,
         },
         "Left" => match current {
@@ -468,6 +550,8 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::SweetenOddLimit => Focus::SweetenMeantone,
             Focus::SweetenInputMode => Focus::SweetenOddLimit,
             Focus::SweetenLookbackMs => Focus::SweetenInputMode,
+            Focus::SweetenHorzOffset2 => Focus::SweetenInput2,
+            Focus::SweetenHorzOffset3 => Focus::SweetenInput3,
             _ => current,
         },
         "Up" => match current {
@@ -479,7 +563,11 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::GridCapo => if ui_state.grid_unequal_toggle {Focus::GridOpen(1)} else {Focus::GridRefMidi},
             Focus::GridOctave => Focus::GridRefPitch,
             Focus::Channel(_) => Focus::Input,
-            Focus::CommandInput => Focus::SweetenMeantone,
+            Focus::CommandInput => Focus::SweetenInput3,
+            Focus::SweetenInput3 => Focus::SweetenInput2,
+            Focus::SweetenHorzOffset3 => Focus::SweetenHorzOffset2,
+            Focus::SweetenInput2 => Focus::SweetenMeantone,
+            Focus::SweetenHorzOffset2 => Focus::SweetenInputMode,
             Focus::SweetenMeantone => Focus::SweetenToggle,
             Focus::SweetenOddLimit => Focus::SweetenStrength,
             Focus::SweetenInputMode => Focus::SweetenCentering,
@@ -516,7 +604,11 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::SweetenStrength => Focus::SweetenOddLimit,
             Focus::SweetenCentering => Focus::SweetenInputMode,
             Focus::SweetenScaling => Focus::SweetenLookbackMs,
-            Focus::SweetenMeantone | Focus::SweetenOddLimit | Focus::SweetenInputMode | Focus::SweetenLookbackMs => Focus::CommandInput,
+            Focus::SweetenMeantone | Focus::SweetenOddLimit => Focus::SweetenInput2,
+            Focus::SweetenInputMode | Focus::SweetenLookbackMs => Focus::SweetenHorzOffset2,
+            Focus::SweetenInput2 => Focus::SweetenInput3,
+            Focus::SweetenHorzOffset2 => Focus::SweetenHorzOffset3,
+            Focus::SweetenInput3 | Focus::SweetenHorzOffset3 => Focus::CommandInput,
             _ => current,
         },
         _ => current,
@@ -674,9 +766,9 @@ fn render_sweetener_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiSt
     let is_active = midi_state.sweetener_enabled;
     let border_color = if is_active { Color::Cyan } else { Color::Green };
     let title = if is_active {
-        " Sweetened 41-EDO (Active) "
+        " Sweetkeys (41 EDO) (Active) "
     } else {
-        " Sweetened 41-EDO "
+        " Sweetkeys (41 EDO) "
     };
 
     let focus_style = |target: Focus| {
@@ -752,18 +844,60 @@ fn render_sweetener_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiSt
         Span::raw("ms"),
     ];
 
+    let in2_name = ui_state
+        .selected_in_2
+        .and_then(|idx| ui_state.in_ports.get(idx))
+        .map(String::as_str)
+        .unwrap_or("None");
+    let in3_name = ui_state
+        .selected_in_3
+        .and_then(|idx| ui_state.in_ports.get(idx))
+        .map(String::as_str)
+        .unwrap_or("None");
+    let off2_str = if ui_state.is_editing_sweeten_offset_2 {
+        format!("<{}_>", ui_state.sweeten_horz_offset_2)
+    } else {
+        format!("[{}]", ui_state.sweeten_horz_offset_2)
+    };
+    let off3_str = if ui_state.is_editing_sweeten_offset_3 {
+        format!("<{}_>", ui_state.sweeten_horz_offset_3)
+    } else {
+        format!("[{}]", ui_state.sweeten_horz_offset_3)
+    };
+
+    let row3 = vec![
+        Span::raw("Input Device 2: "),
+        Span::styled(format!("[ {} ]", in2_name), focus_style(Focus::SweetenInput2)),
+        Span::raw("   Horz Offset: "),
+        Span::styled(off2_str, focus_style(Focus::SweetenHorzOffset2)),
+    ];
+
+    let row4 = vec![
+        Span::raw("Input Device 3: "),
+        Span::styled(format!("[ {} ]", in3_name), focus_style(Focus::SweetenInput3)),
+        Span::raw("   Horz Offset: "),
+        Span::styled(off3_str, focus_style(Focus::SweetenHorzOffset3)),
+    ];
+
     let status_style = if is_active {
         Style::default().fg(Color::Cyan)
     } else {
         Style::default().fg(Color::DarkGray)
     };
-    let row3 = vec![
+    let row5 = vec![
         Span::raw("Status: "),
         Span::styled(&midi_state.last_sweeten_summary, status_style),
     ];
 
     f.render_widget(
-        Paragraph::new(vec![Line::from(row1), Line::from(row2), Line::from(row3)]).block(
+        Paragraph::new(vec![
+            Line::from(row1),
+            Line::from(row2),
+            Line::from(row3),
+            Line::from(row4),
+            Line::from(row5),
+        ])
+        .block(
             Block::default()
                 .title(title)
                 .borders(Borders::ALL)
@@ -836,7 +970,7 @@ pub fn run_tui(
                 .constraints([
                     Constraint::Length(7),
                     Constraint::Length(3),
-                    Constraint::Min(18),
+                    Constraint::Min(20),
                     Constraint::Length(5),
                     Constraint::Length(3)
                 ].as_ref())
@@ -855,7 +989,7 @@ pub fn run_tui(
                 .constraints([
                     Constraint::Length(3),
                     Constraint::Min(10),
-                    Constraint::Length(5),
+                    Constraint::Length(7),
                 ].as_ref())
                 .split(middle_chunks[0]);
 
@@ -873,18 +1007,22 @@ pub fn run_tui(
             // Draw the Menu on top of everything if active
             if ui_state.is_menu_active {
                 let term_area = f.area();
-                
-                let x_pos = match ui_state.focus {
-                    Focus::Input => 16,
-                    Focus::Output => 46, // "Input Device" + Value + padding
-                    _ => 16,
+
+                let (x_pos, raw_y) = match ui_state.focus {
+                    Focus::Input => (16, 3),
+                    Focus::Output => (46, 3), // "Input Device" + Value + padding
+                    Focus::SweetenInput2 | Focus::SweetenInput3 => {
+                        (left_chunks[2].x + 16, left_chunks[2].y.saturating_sub(2))
+                    }
+                    _ => (16, 3),
                 };
-                
+
                 let width = 40.min(term_area.width.saturating_sub(x_pos));
                 let height = 12.min(term_area.height.saturating_sub(3));
-                
-                let popup_area = Rect::new(x_pos, 3, width, height);
-                
+                let y_pos = raw_y.min(term_area.height.saturating_sub(height));
+
+                let popup_area = Rect::new(x_pos, y_pos, width, height);
+
                 let menu = Menu::new();
                 f.render_stateful_widget(menu, popup_area, &mut ui_state.menu_state);
             }
@@ -917,6 +1055,8 @@ pub fn run_tui(
                             && !ui_state.is_editing_sweeten_lookback
                             && !ui_state.is_editing_sweeten_strength
                             && !ui_state.is_editing_sweeten_odd_limit
+                            && !ui_state.is_editing_sweeten_offset_2
+                            && !ui_state.is_editing_sweeten_offset_3
                             && !ui_state.is_menu_active
                             && !ui_state.is_editing_pb
                             && !ui_state.is_typing_in_notepad
@@ -1011,11 +1151,24 @@ pub fn run_tui(
 
                     if ui_state.is_menu_active {
                         match key.code {
+                            KeyCode::Char('0')
+                                if ui_state.focus == Focus::SweetenInput2
+                                    || ui_state.focus == Focus::SweetenInput3 =>
+                            {
+                                ui_state.is_menu_active = false;
+                                ui_state.menu_state.reset();
+                                let slot = if ui_state.focus == Focus::SweetenInput2 { 1 } else { 2 };
+                                return Ok(UiAction::ChangeExtraInput(slot, None));
+                            }
                             KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
                                 let idx = (c.to_digit(10).unwrap() - 1) as usize;
                                 
                                 let action = if ui_state.focus == Focus::Input && idx < ui_state.in_ports.len() {
                                     Some(MenuAction::SelectInput(idx))
+                                } else if ui_state.focus == Focus::SweetenInput2 && idx < ui_state.in_ports.len() {
+                                    Some(MenuAction::SelectInput2(Some(idx)))
+                                } else if ui_state.focus == Focus::SweetenInput3 && idx < ui_state.in_ports.len() {
+                                    Some(MenuAction::SelectInput3(Some(idx)))
                                 } else if ui_state.focus == Focus::Output && idx < ui_state.out_ports.len() {
                                     Some(MenuAction::SelectOutput(idx))
                                 } else {
@@ -1027,6 +1180,8 @@ pub fn run_tui(
                                     ui_state.menu_state.reset();
                                     match act {
                                         MenuAction::SelectInput(i) => return Ok(UiAction::ChangeInput(i)),
+                                        MenuAction::SelectInput2(opt) => return Ok(UiAction::ChangeExtraInput(1, opt)),
+                                        MenuAction::SelectInput3(opt) => return Ok(UiAction::ChangeExtraInput(2, opt)),
                                         MenuAction::SelectOutput(i) => return Ok(UiAction::ChangeOutput(i)),
                                     }
                                 }
@@ -1048,10 +1203,53 @@ pub fn run_tui(
                             ui_state.menu_state.reset();
                             match action {
                                 MenuAction::SelectInput(idx) => return Ok(UiAction::ChangeInput(idx)),
+                                MenuAction::SelectInput2(opt) => return Ok(UiAction::ChangeExtraInput(1, opt)),
+                                MenuAction::SelectInput3(opt) => return Ok(UiAction::ChangeExtraInput(2, opt)),
                                 MenuAction::SelectOutput(idx) => return Ok(UiAction::ChangeOutput(idx)),
                             }
                         }
                         continue;
+                    } else if ui_state.is_editing_sweeten_offset_2 || ui_state.is_editing_sweeten_offset_3 {
+                        let is_slot_2 = ui_state.is_editing_sweeten_offset_2;
+                        let (buf, clear_flag) = if is_slot_2 {
+                            (&mut ui_state.sweeten_horz_offset_2, &mut ui_state.clear_sweeten_offset_2)
+                        } else {
+                            (&mut ui_state.sweeten_horz_offset_3, &mut ui_state.clear_sweeten_offset_3)
+                        };
+                        match key.code {
+                            KeyCode::Char(c) if c.is_ascii_digit() || c == '-' => {
+                                if *clear_flag {
+                                    buf.clear();
+                                    *clear_flag = false;
+                                }
+                                if (c == '-' && buf.is_empty()) || (c.is_ascii_digit() && buf.len() < 5) {
+                                    buf.push(c);
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                *clear_flag = false;
+                                buf.pop();
+                            }
+                            KeyCode::Enter => {
+                                let default_val = if is_slot_2 {
+                                    DEFAULT_HORZ_OFFSET_2
+                                } else {
+                                    DEFAULT_HORZ_OFFSET_3
+                                };
+                                match buf.trim().parse::<i32>() {
+                                    Ok(v) => *buf = v.to_string(),
+                                    Err(_) => *buf = default_val.to_string(),
+                                }
+                                ui_state.is_editing_sweeten_offset_2 = false;
+                                ui_state.is_editing_sweeten_offset_3 = false;
+                                ui_state.apply_sweetener_change(state_mutex.clone(), true, false);
+                            }
+                            KeyCode::Esc => {
+                                ui_state.is_editing_sweeten_offset_2 = false;
+                                ui_state.is_editing_sweeten_offset_3 = false;
+                            }
+                            _ => {}
+                        }
                     } else if ui_state.is_editing_sweeten_strength {
                         match key.code {
                             KeyCode::Up | KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => {
@@ -1294,17 +1492,17 @@ pub fn run_tui(
                                             {
                                                 ui_state.active_tuning_mode = "guitar_grid".to_string();
                                                 ui_state.apply_current_grid(state_mutex.clone());
-                                                ui_state.logs.push("Sweetened 41-EDO disabled; restored Guitar Grid.".to_string());
+                                                ui_state.logs.push("Sweetkeys (41 EDO) disabled; restored Guitar Grid.".to_string());
                                             } else if ui_state.pre_sweeten_mode == "file" {
                                                 ui_state.active_tuning_mode = "file".to_string();
                                                 match crate::tuning::sync_notepad_tuning(state_mutex.clone(), ui_state.scl_textarea.lines(), ui_state.kbm_textarea.lines()) {
-                                                    Ok(msg) => ui_state.logs.push(format!("Sweetened 41-EDO disabled. {}", msg)),
+                                                    Ok(msg) => ui_state.logs.push(format!("Sweetkeys (41 EDO) disabled. {}", msg)),
                                                     Err(e) => ui_state.logs.push(format!("Notepad Parse Error: {}", e)),
                                                 }
                                             } else {
                                                 ui_state.active_tuning_mode = "equal_division".to_string();
                                                 match apply_equal_division(state_mutex.clone(), &ui_state.divisions_input, &ui_state.interval_input) {
-                                                    Ok(msg) => ui_state.logs.push(format!("Sweetened 41-EDO disabled. {}", msg)),
+                                                    Ok(msg) => ui_state.logs.push(format!("Sweetkeys (41 EDO) disabled. {}", msg)),
                                                     Err(e) => ui_state.logs.push(format!("ED Error: {}", e)),
                                                 }
                                             }
@@ -1349,6 +1547,40 @@ pub fn run_tui(
                                     Focus::SweetenLookbackMs => {
                                         ui_state.is_editing_sweeten_lookback = true;
                                         ui_state.clear_sweeten_lookback = true;
+                                    }
+                                    Focus::SweetenInput2 => {
+                                        ui_state.is_menu_active = true;
+                                        let mut items = vec![MenuItem::item("0. None".to_string(), MenuAction::SelectInput2(None))];
+                                        items.extend(ui_state.in_ports.iter().enumerate().map(|(i, name)| {
+                                            MenuItem::item(format!("{}. {}", i + 1, name), MenuAction::SelectInput2(Some(i)))
+                                        }));
+                                        ui_state.menu_state = MenuState::new(vec![MenuItem::group("Select Input 2", items)]);
+                                        ui_state.menu_state.down();
+                                        let highlight = ui_state.selected_in_2.map_or(0, |idx| idx + 1);
+                                        for _ in 0..highlight + 1 {
+                                            ui_state.menu_state.down();
+                                        }
+                                    }
+                                    Focus::SweetenInput3 => {
+                                        ui_state.is_menu_active = true;
+                                        let mut items = vec![MenuItem::item("0. None".to_string(), MenuAction::SelectInput3(None))];
+                                        items.extend(ui_state.in_ports.iter().enumerate().map(|(i, name)| {
+                                            MenuItem::item(format!("{}. {}", i + 1, name), MenuAction::SelectInput3(Some(i)))
+                                        }));
+                                        ui_state.menu_state = MenuState::new(vec![MenuItem::group("Select Input 3", items)]);
+                                        ui_state.menu_state.down();
+                                        let highlight = ui_state.selected_in_3.map_or(0, |idx| idx + 1);
+                                        for _ in 0..highlight + 1 {
+                                            ui_state.menu_state.down();
+                                        }
+                                    }
+                                    Focus::SweetenHorzOffset2 => {
+                                        ui_state.is_editing_sweeten_offset_2 = true;
+                                        ui_state.clear_sweeten_offset_2 = true;
+                                    }
+                                    Focus::SweetenHorzOffset3 => {
+                                        ui_state.is_editing_sweeten_offset_3 = true;
+                                        ui_state.clear_sweeten_offset_3 = true;
                                     }
                                     Focus::Channel(i) => { let mut s = state_mutex.lock().unwrap(); if s.is_mpe && i == 0 { ui_state.logs.push("Channel 1 is MPE Master (cannot disable).".to_string()); } else { s.channel_enabled[i] = !s.channel_enabled[i]; } }
                                     Focus::Notepad => { ui_state.is_typing_in_notepad = true; ui_state.logs.push("Entered Notepad. Press Esc to exit. Press Tab to switch files.".to_string()); }
