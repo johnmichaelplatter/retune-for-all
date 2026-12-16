@@ -52,7 +52,7 @@ The interface is built to behave like a fast, interactive spreadsheet. Every par
 
 ## Tuning Modules
 
-`retune-for-all` features three distinct tuning engines:
+`retune-for-all` features four distinct tuning engines:
 
 ### 1. Equal Division
 ![alt text](images/image-1.png)
@@ -83,6 +83,22 @@ _Note: This mapping currently assumes MIDI note 0 is at the top left of the grid
     * Note that one additional convenience interval style can be used beyond scl standards: `n` steps of `m` EDO can be written `n\m`
 * **On-The-Fly Editing:** You can write or edit Scala text fields natively in the File panel. Pressing `Enter` on a row instantly updates the scale structure and retunes active hardware channels. Press `Esc` to safely exit the editor.
 
+### 4. Sweetkeys (41-EDO Adaptive Just Intonation)
+
+An algorithm invented by Kite Giedraitis, **Sweetkeys** dynamically re-bends all sounding voices from 41-EDO into Just Intonation based on the notes currently being played. 41 EDO has excellent resolution for defining chords of 13-limit Just Intonation, and Sweetkeys leverages this fact to allow the player to "think" in an EDO while tuning chords in JI. 
+
+* **Hotkey:** Press `w`, `Enter` to toggle **SWeeten** `ON`/`OFF`.
+* **Guitar Grid Integration:** While **SWeeten** is `ON`, the Guitar Grid's EDO is locked to `41`, while its open strings (`S1`–`S8`), horizontal steps / unequal frets, capo, octave, and reference pitch can define your grid controller layout. Turn **SWeeten** `OFF` to return to standard Guitar Grid mode. 
+* **Controls:**
+  * **Strength (`0%`–`100%`):** Press `Enter` to enter adjust mode, use **Up/Down** arrows to step in 5% increments (with live re-bending), and press `Enter` again to exit. 0% plays notes in straight 41 EDO while 100% plays the Sweetkeys chord.
+  * **Center (`MinMax` / `ZeroSum`) & Scale (`Clamp` / `Linear`):** Choose how chord deviations are centered around 41-EDO and scaled by Strength.
+  * **Meantone (`On` / `Off`):** Enables quarter-comma meantone tempering on 4+ note chords containing a `23\41` fifth.
+  * **OddLim (`1`–`67`):** Press `Enter` and use **Up/Down** arrows to adjust the odd-limit used for harmonic/subharmonic series chord matching.
+  * **Grid Map (`QtrFifths`, `vMaj3rdsKite`, `4thsFull41`, `GtrGrid`):** Choose one of three built-in 41-EDO grid controller layouts or use your custom 41-EDO Guitar Grid (`GtrGrid`).
+  * **Lookback (`ms`, default `100ms`):** Normally, Sweetkeys only re-sweetens on **Note On**—not on **Note Off**—so releasing notes from a held chord won't cause remaining notes to audibly jump in pitch. However, when playing legato chord transitions, a finger from the previous chord often releases *slightly after* the new chord's Note On arrives. If a **Note Off** for a different pitch arrives within the **Lookback** window after a Note On, Sweetkeys treats it as a legato overlap and immediately re-sweetens the new chord without the old note polluting it. Set to `0` to disable Note-Off re-sweetening completely, or increase if you play slower legato transitions.
+* **Multi-Input Support (`Input Device 2` & `Input Device 3`):** Bind up to two additional MIDI input devices as horizontal extensions of the active input mode, each with its own signed **Horz Offset** (defaults `9` and `18` frets/columns). Notes played across all three controllers are combined into a single unified chord sweetener and routed to the Output Device.
+* **Tuning Latch (`l`):** While Sweetkeys is active and a chord is held, press `l` to latch the current sweetening—applying each retuned pitch class's offset across octaves while leaving unlatched pitch classes in 41-EDO. Press `l` again to return to the normal adaptive mode.
+
 ---
 
 ## Saving & Loading Presets
@@ -98,3 +114,10 @@ Your configurations are written directly into a human-readable local configurati
 
 This project is open-source and licensed under the terms of the **MIT License**. You are free to modify, distribute, and utilize this software in any personal or commercial derivative work provided attribution is maintained.
 
+## Changelog
+
+### v0.2.0 
+- added Sweetkeys tuning mode, an adaptive 41 EDO to JI retuning algorithm invented by Kite G
+  - added option for 3 simultaneous grid inputs
+- some internal tuning engine adjustments
+- removed redundant Ref MIDI guitar grid parameter

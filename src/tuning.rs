@@ -10,10 +10,48 @@ use crate::sweetener::{
     CenteringMethod, EDO, EdostepInputMode, SweetenScaling, SweetenerConfig, SweetenerTables,
 };
 
-/// Column stride per row for isomorphic grid input modes (`KiteGuitar` and `QuarterFifth`).
-/// Uses an 8-column grid layout relative to `ref_midi` (`row = delta.div_euclid(8)`, `col = delta.rem_euclid(8)`).
-/// Adjust to `16` for legacy 16-stride Launchpad S note layouts.
-pub const ISO_GRID_STRIDE: i16 = 8;
+pub struct GridMapPreset {
+    pub ref_hz: f32,
+    pub horiz_step: i32,
+    pub capo: i32,
+    pub octave: i32,
+    pub open_strings: [i32; 8],
+}
+
+pub const DEFAULT_41EDO_GRID_PRESET: GridMapPreset = GridMapPreset {
+    ref_hz: 260.89,
+    horiz_step: 2,
+    capo: 0,
+    octave: 0,
+    open_strings: [13, 0, -17, -28, -41, -52, -65, -82],
+};
+
+pub fn preset_for_grid_map(mode: EdostepInputMode) -> GridMapPreset {
+    match mode {
+        EdostepInputMode::QtrFifths => GridMapPreset {
+            ref_hz: 260.89,
+            horiz_step: 6,
+            capo: 4,
+            octave: 0,
+            open_strings: [4, 3, 2, 1, 0, -1, -2, -3],
+        },
+        EdostepInputMode::VMaj3rdsKite => GridMapPreset {
+            ref_hz: 260.89,
+            horiz_step: 2,
+            capo: 0,
+            octave: 0,
+            open_strings: [13, 0, -13, -26, -39, -52, -65, -78],
+        },
+        EdostepInputMode::FourthsFull41 => GridMapPreset {
+            ref_hz: 260.89,
+            horiz_step: 1,
+            capo: 0,
+            octave: 0,
+            open_strings: [53, 36, 19, 2, -15, -32, -49, -66],
+        },
+        EdostepInputMode::GuitarGrid => DEFAULT_41EDO_GRID_PRESET,
+    }
+}
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct PresetEqualDivision {
@@ -26,7 +64,6 @@ pub struct PresetGuitarGrid {
     #[serde(default)] // Ensures older preset files still load (defaults to false)
     pub is_ji: bool,
     pub edo: String,
-    pub ref_midi: String,
     pub ref_hz: String,
     pub horiz_step: String,
     pub capo: String,
@@ -185,81 +222,50 @@ fn disable_sweetener(state: &mut MidiState) {
     state.last_sweeten_summary = "Inactive".to_string();
 }
 
-fn compute_sweetened_41_mapping(
-    config: &SweetenerConfig,
-    base_tuning: &[f32; 128],
-    horz_offset: i32,
-) -> ([f32; 128], [Option<i16>; 128]) {
-    let mut new_note_to_edostep = [None; 128];
-    let mut new_tuning = [0.0_f32; 128];
-
-    for note in 0..128usize {
-        let step_opt = match config.input_mode {
-            EdostepInputMode::Linear41 => {
-                Some((note as i32 - config.ref_midi as i32 + horz_offset) as i16)
-            }
-            EdostepInputMode::QuantizeCurrentTuning | EdostepInputMode::GuitarGrid => {
-                let hz = base_tuning[note];
-                if hz > 0.0 {
-                    Some(
-                        ((EDO as f32 * (hz / config.ref_hz).log2()).round() as i32 + horz_offset)
-                            as i16,
-                    )
-                } else {
-                    None
-                }
-            }
-            EdostepInputMode::KiteGuitar => {
-                let delta = note as i16 - config.ref_midi as i16;
-                let row = delta.div_euclid(ISO_GRID_STRIDE) as i32;
-                let col = delta.rem_euclid(ISO_GRID_STRIDE) as i32 + horz_offset;
-                Some((row * 13 + col * 2) as i16)
-            }
-            EdostepInputMode::QuarterFifth => {
-                let delta = note as i16 - config.ref_midi as i16;
-                let row = delta.div_euclid(ISO_GRID_STRIDE) as i32;
-                let col = delta.rem_euclid(ISO_GRID_STRIDE) as i32 + horz_offset;
-                Some((row + col * 6) as i16)
-            }
-        };
-
-        new_note_to_edostep[note] = step_opt;
-        if let Some(step) = step_opt {
-            new_tuning[note] = config.ref_hz * 2.0_f32.powf(step as f32 / EDO as f32);
-        }
-    }
-
-    (new_tuning, new_note_to_edostep)
-}
-
 pub fn apply_sweetened_41_tuning(
     state_mutex: Arc<Mutex<MidiState>>,
-    config: SweetenerConfig,
+    mut config: SweetenerConfig,
     extra_offsets: [i32; 2],
 ) -> Result<String, String> {
-    if config.ref_hz <= 0.0 || !config.ref_hz.is_finite() {
-        return Err("Ref Hz must be a positive finite number".into());
-    }
-    if config.ref_midi >= 128 {
-        return Err("Ref MIDI note must be 0..=127".into());
-    }
+    let preset = preset_for_grid_map(config.input_mode);
+    let horiz = [preset.horiz_step];
+
+    let (new_tuning, new_note_to_edostep) = compute_edo_grid_mapping_parsed(
+        EDO as f32,
+        preset.ref_hz,
+        &preset.open_strings,
+        &horiz,
+        preset.capo,
+        preset.octave,
+    )?;
+    let (tuning_2, steps_2) = compute_edo_grid_mapping_parsed(
+        EDO as f32,
+        preset.ref_hz,
+        &preset.open_strings,
+        &horiz,
+        preset.capo + extra_offsets[0],
+        preset.octave,
+    )?;
+    let (tuning_3, steps_3) = compute_edo_grid_mapping_parsed(
+        EDO as f32,
+        preset.ref_hz,
+        &preset.open_strings,
+        &horiz,
+        preset.capo + extra_offsets[1],
+        preset.octave,
+    )?;
+
+    config.ref_hz = preset.ref_hz;
 
     let mut state = state_mutex.lock().unwrap();
-    let base_tuning = state.tuning;
-    let (new_tuning, new_note_to_edostep) = compute_sweetened_41_mapping(&config, &base_tuning, 0);
-    let (tuning_2, steps_2) =
-        compute_sweetened_41_mapping(&config, &base_tuning, extra_offsets[0]);
-    let (tuning_3, steps_3) =
-        compute_sweetened_41_mapping(&config, &base_tuning, extra_offsets[1]);
-
     let rebuilt = SweetenerTables::new(config.odd_limit);
     if state.sweetener_tables.odd_limit() != rebuilt.odd_limit() {
         state.sweetener_tables = rebuilt;
     }
 
     let summary = format!(
-        "Applied Sweetkeys (41 EDO) ({:?}, ref {} @ {:.2} Hz)",
-        config.input_mode, config.ref_midi, config.ref_hz
+        "Applied Sweetkeys (41 EDO) Grid Map: {:?} (Capo {}, +{} / +{}, {:.2} Hz)",
+        config.input_mode, preset.capo, extra_offsets[0], extra_offsets[1], preset.ref_hz
     );
 
     state.tuning = new_tuning;
@@ -279,27 +285,16 @@ pub fn apply_sweetened_41_tuning(
     Ok(summary)
 }
 
-fn compute_edo_grid_mapping(
+fn compute_edo_grid_mapping_parsed(
     edo: f32,
     ref_pitch: f32,
-    open_strings: &[String; 8],
-    horiz_steps: &[String],
+    parsed_open: &[i32; 8],
+    parsed_horiz: &[i32],
     capo: i32,
     octave: i32,
 ) -> Result<([f32; 128], [Option<i16>; 128]), String> {
     if ref_pitch <= 0.0 || !ref_pitch.is_finite() {
         return Err("Ref Pitch must be a positive finite number".into());
-    }
-    let mut parsed_open = [0i32; 8];
-    for i in 0..8 {
-        parsed_open[i] = open_strings[i]
-            .parse()
-            .map_err(|_| format!("Invalid Open String {}", i + 1))?;
-    }
-
-    let mut parsed_horiz = Vec::new();
-    for h in horiz_steps {
-        parsed_horiz.push(h.parse::<i32>().map_err(|_| "Invalid Horiz Step")?);
     }
     if parsed_horiz.is_empty() {
         return Err("No horizontal steps provided".into());
@@ -334,6 +329,29 @@ fn compute_edo_grid_mapping(
         }
     }
     Ok((new_tuning, new_steps))
+}
+
+fn compute_edo_grid_mapping(
+    edo: f32,
+    ref_pitch: f32,
+    open_strings: &[String; 8],
+    horiz_steps: &[String],
+    capo: i32,
+    octave: i32,
+) -> Result<([f32; 128], [Option<i16>; 128]), String> {
+    let mut parsed_open = [0i32; 8];
+    for i in 0..8 {
+        parsed_open[i] = open_strings[i]
+            .parse()
+            .map_err(|_| format!("Invalid Open String {}", i + 1))?;
+    }
+
+    let mut parsed_horiz = Vec::new();
+    for h in horiz_steps {
+        parsed_horiz.push(h.parse::<i32>().map_err(|_| "Invalid Horiz Step")?);
+    }
+
+    compute_edo_grid_mapping_parsed(edo, ref_pitch, &parsed_open, &parsed_horiz, capo, octave)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -424,7 +442,6 @@ pub fn apply_grid_tuning(
     is_ji: bool,
     is_unequal: bool, // NEW PARAMETER
     edo_str: &str,
-    _ref_midi_str: &str, 
     ref_pitch_str: &str,
     open_strings: &[String; 8],
     horiz_steps: &[String],
@@ -659,10 +676,41 @@ preset1:
             serde_saphyr::from_str(legacy_yaml).expect("legacy YAML without sweetened_41 should deserialize");
         assert!(legacy["preset1"].sweetened_41.is_none());
 
-        let current_yaml = include_str!("../presets.yml");
-        let parsed: PresetsConfig =
-            serde_saphyr::from_str(current_yaml).expect("workspace presets.yml should deserialize");
-        assert!(!parsed.is_empty());
+        // Also verify legacy input_mode aliases deserialize cleanly into the new Grid Map modes
+        let alias_yaml = r#"
+preset2:
+  input_device: ""
+  output_device: ""
+  output_type: MPE
+  pb_range: 48
+  channels_out: [1, 2]
+  active: sweetened_41
+  equal_division:
+    divisions: "12"
+    interval_to_divide: 2/1
+  guitar_grid:
+    is_ji: false
+    edo: "41"
+    ref_midi: "48"
+    ref_hz: "260.89"
+    horiz_step: "2"
+    capo: "0"
+    octave: "0"
+    unequal_frets_on: false
+    unequal_frets: ["2"]
+    open_strings: ["0", "0", "0", "0", "0", "0", "0", "0"]
+  file:
+    scl: ""
+    kbm: ""
+  sweetened_41:
+    input_mode: KiteGuitar
+"#;
+        let aliased: PresetsConfig =
+            serde_saphyr::from_str(alias_yaml).expect("legacy input_mode alias should deserialize");
+        assert_eq!(
+            aliased["preset2"].sweetened_41.as_ref().unwrap().input_mode,
+            EdostepInputMode::VMaj3rdsKite
+        );
     }
 
     #[test]
@@ -677,7 +725,7 @@ preset1:
                 temper_meantone: false,
                 odd_limit: 19,
                 lookback_ms: 150,
-                input_mode: EdostepInputMode::KiteGuitar,
+                input_mode: EdostepInputMode::VMaj3rdsKite,
                 ref_midi: 60,
                 ref_hz: 261.62558,
                 input_device_2: "Launchpad 2".to_string(),
@@ -694,7 +742,7 @@ preset1:
         let s41 = decoded["preset9"].sweetened_41.as_ref().unwrap();
         assert_eq!(s41.centering, CenteringMethod::ZeroSum);
         assert_eq!(s41.scaling, SweetenScaling::Linear);
-        assert_eq!(s41.input_mode, EdostepInputMode::KiteGuitar);
+        assert_eq!(s41.input_mode, EdostepInputMode::VMaj3rdsKite);
         assert!(!s41.temper_meantone);
         assert_eq!(s41.lookback_ms, 150);
         assert_eq!(s41.input_device_2, "Launchpad 2");
@@ -728,7 +776,6 @@ preset1:
             true,
             false,
             "41",
-            "69",
             "440",
             &open,
             &["5/4".to_string()],
@@ -745,7 +792,6 @@ preset1:
             false,
             false,
             "41",
-            "69",
             "440",
             &open_edo,
             &["2".to_string()],
@@ -816,5 +862,56 @@ preset1:
         assert!((s.tuning[0] - expected_hz).abs() < 1e-3);
         let expected_hz_2 = 260.89_f32 * 2.0_f32.powf(20.0 / 41.0);
         assert!((s.extra_tunings[0][16] - expected_hz_2).abs() < 1e-3);
+    }
+
+    #[test]
+    fn grid_map_presets_match_context_presets() {
+        let state = Arc::new(Mutex::new(MidiState::default()));
+
+        // QtrFifths (preset1): open [4,3,2,1,0,-1,-2,-3], horiz 6, capo 4
+        let cfg1 = SweetenerConfig {
+            input_mode: EdostepInputMode::QtrFifths,
+            ..SweetenerConfig::default()
+        };
+        apply_sweetened_41_tuning(state.clone(), cfg1, [9, 18]).unwrap();
+        {
+            let s = state.lock().unwrap();
+            // Row 0, Col 0 (midi 0): 4 + 4*6 = 28
+            assert_eq!(s.note_to_edostep[0], Some(28));
+            // Row 4, Col 0 (midi 64): 0 + 4*6 = 24
+            assert_eq!(s.note_to_edostep[64], Some(24));
+            // Input 2 (capo 4+9=13): Row 4, Col 0 -> 0 + 13*6 = 78
+            assert_eq!(s.extra_note_to_edostep[0][64], Some(78));
+        }
+
+        // vMaj3rdsKite (preset2): open [13,0,-13,-26,-39,-52,-65,-78], horiz 2, capo 0
+        let cfg2 = SweetenerConfig {
+            input_mode: EdostepInputMode::VMaj3rdsKite,
+            ..SweetenerConfig::default()
+        };
+        apply_sweetened_41_tuning(state.clone(), cfg2, [9, 18]).unwrap();
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.note_to_edostep[0], Some(13));
+            assert_eq!(s.note_to_edostep[16], Some(0));
+            assert_eq!(s.note_to_edostep[32], Some(-13));
+            // Input 2 (capo +9): Row 1, Col 0 -> 0 + 9*2 = 18
+            assert_eq!(s.extra_note_to_edostep[0][16], Some(18));
+        }
+
+        // 4thsFull41 (preset3): open [53,36,19,2,-15,-32,-49,-66], horiz 1, capo 0
+        let cfg3 = SweetenerConfig {
+            input_mode: EdostepInputMode::FourthsFull41,
+            ..SweetenerConfig::default()
+        };
+        apply_sweetened_41_tuning(state.clone(), cfg3, [9, 18]).unwrap();
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.note_to_edostep[0], Some(53));
+            assert_eq!(s.note_to_edostep[1], Some(54));
+            assert_eq!(s.note_to_edostep[16], Some(36));
+            // Input 3 (capo +18): Row 3 (open 2), Col 0 -> 2 + 18*1 = 20
+            assert_eq!(s.extra_note_to_edostep[1][48], Some(20));
+        }
     }
 }

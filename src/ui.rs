@@ -42,7 +42,7 @@ pub enum MenuAction {
 pub enum Focus {
     Input, Output, Mode, PitchBend, Channel(usize),
     Divisions, Interval,
-    GridModeToggle, GridEdo, GridRefMidi, GridRefPitch, GridHoriz, GridCapo, GridOctave,
+    GridModeToggle, GridEdo, GridRefPitch, GridHoriz, GridCapo, GridOctave,
     GridUnequalToggle, GridUnequal(usize), GridOpen(usize),
     SweetenToggle, SweetenStrength, SweetenCentering, SweetenScaling,
     SweetenMeantone, SweetenOddLimit, SweetenInputMode, SweetenLookbackMs,
@@ -68,7 +68,6 @@ pub struct UiState {
 
     pub grid_is_ji: bool, // NEW: Tracks EDO vs JI Mode
     pub grid_edo: String,
-    pub grid_ref_midi: String,
     pub grid_ref_pitch: String,
     pub grid_horiz: String,
     pub grid_capo: String,
@@ -151,7 +150,6 @@ impl Default for UiState {
 
             grid_is_ji: false,
             grid_edo: "41".to_string(),
-            grid_ref_midi: "48".to_string(),
             grid_ref_pitch: "260.89".to_string(),
             grid_horiz: "2".to_string(),
             grid_capo: "0".to_string(),
@@ -185,7 +183,7 @@ impl Default for UiState {
             sweeten_centering: CenteringMethod::MinMax,
             sweeten_scaling: SweetenScaling::Clamp,
             sweeten_meantone: true,
-            sweeten_input_mode: EdostepInputMode::Linear41,
+            sweeten_input_mode: EdostepInputMode::QtrFifths,
             sweeten_lookback_input: "100".to_string(),
             is_editing_sweeten_lookback: false,
             clear_sweeten_lookback: false,
@@ -235,19 +233,44 @@ impl UiState {
         ]
     }
 
+    fn reset_grid_to_default_41edo(&mut self) {
+        self.grid_is_ji = false;
+        self.grid_edo = "41".to_string();
+        self.grid_ref_pitch = "260.89".to_string();
+        self.grid_horiz = "2".to_string();
+        self.grid_capo = "0".to_string();
+        self.grid_octave = "0".to_string();
+        self.grid_open = [
+            "13".to_string(),
+            "0".to_string(),
+            "-17".to_string(),
+            "-28".to_string(),
+            "-41".to_string(),
+            "-52".to_string(),
+            "-65".to_string(),
+            "-82".to_string(),
+        ];
+        self.grid_unequal = std::array::from_fn(|_| "2".to_string());
+        self.grid_unequal_toggle = false;
+    }
+
     fn apply_current_grid(&mut self, state_mutex: Arc<Mutex<MidiState>>) {
-        let horiz = if self.grid_unequal_toggle {
-            self.grid_unequal.to_vec()
-        } else {
-            vec![self.grid_horiz.clone()]
-        };
         if self.is_sweeten_active() {
+            if self.grid_is_ji || self.grid_edo.trim() != "41" {
+                self.reset_grid_to_default_41edo();
+                self.logs.push("Reverted Guitar Grid to default 41-EDO template for Sweetkeys.".to_string());
+            }
+            let horiz = if self.grid_unequal_toggle {
+                self.grid_unequal.to_vec()
+            } else {
+                vec![self.grid_horiz.clone()]
+            };
             self.sweeten_input_mode = EdostepInputMode::GuitarGrid;
             let cfg = self.build_sweetener_config();
             let offsets = self.extra_horz_offsets();
             match apply_sweetened_41_grid_tuning(
-                state_mutex,
-                cfg,
+                state_mutex.clone(),
+                cfg.clone(),
                 &self.grid_ref_pitch,
                 &self.grid_open,
                 &horiz,
@@ -256,16 +279,36 @@ impl UiState {
                 offsets,
             ) {
                 Ok(msg) => self.logs.push(msg),
-                Err(e) => self.logs.push(format!("Grid Error: {}", e)),
+                Err(_) => {
+                    self.reset_grid_to_default_41edo();
+                    let default_horiz = vec![self.grid_horiz.clone()];
+                    match apply_sweetened_41_grid_tuning(
+                        state_mutex,
+                        cfg,
+                        &self.grid_ref_pitch,
+                        &self.grid_open,
+                        &default_horiz,
+                        &self.grid_capo,
+                        &self.grid_octave,
+                        offsets,
+                    ) {
+                        Ok(msg) => self.logs.push(format!("Reverted to default 41-EDO grid. {}", msg)),
+                        Err(e) => self.logs.push(format!("Grid Error: {}", e)),
+                    }
+                }
             }
         } else {
+            let horiz = if self.grid_unequal_toggle {
+                self.grid_unequal.to_vec()
+            } else {
+                vec![self.grid_horiz.clone()]
+            };
             self.active_tuning_mode = "guitar_grid".to_string();
             match apply_grid_tuning(
                 state_mutex,
                 self.grid_is_ji,
                 self.grid_unequal_toggle,
                 &self.grid_edo,
-                &self.grid_ref_midi,
                 &self.grid_ref_pitch,
                 &self.grid_open,
                 &horiz,
@@ -326,7 +369,6 @@ impl UiState {
             
             self.grid_is_ji = preset.guitar_grid.is_ji;
             self.grid_edo = preset.guitar_grid.edo.clone();
-            self.grid_ref_midi = preset.guitar_grid.ref_midi.clone();
             self.grid_ref_pitch = preset.guitar_grid.ref_hz.clone();
             self.grid_horiz = preset.guitar_grid.horiz_step.clone();
             self.grid_capo = preset.guitar_grid.capo.clone();
@@ -400,7 +442,7 @@ impl UiState {
                 "equal_division" => { let _ = apply_equal_division(state_mutex.clone(), &self.divisions_input, &self.interval_input); }
                 "guitar_grid" => {
                     let horiz = if self.grid_unequal_toggle { self.grid_unequal.to_vec() } else { vec![self.grid_horiz.clone()] };
-                    let _ = apply_grid_tuning(state_mutex.clone(), self.grid_is_ji, self.grid_unequal_toggle, &self.grid_edo, &self.grid_ref_midi, &self.grid_ref_pitch, &self.grid_open, &horiz, &self.grid_capo, &self.grid_octave);
+                    let _ = apply_grid_tuning(state_mutex.clone(), self.grid_is_ji, self.grid_unequal_toggle, &self.grid_edo, &self.grid_ref_pitch, &self.grid_open, &horiz, &self.grid_capo, &self.grid_octave);
                 }
                 "file" => { let _ = crate::tuning::sync_notepad_tuning(state_mutex.clone(), self.scl_textarea.lines(), self.kbm_textarea.lines()); }
                 "sweetened_41" => {
@@ -455,7 +497,7 @@ impl UiState {
             equal_division: crate::tuning::PresetEqualDivision { divisions: self.divisions_input.clone(), interval_to_divide: self.interval_input.clone() },
             guitar_grid: crate::tuning::PresetGuitarGrid {
                 is_ji: self.grid_is_ji,
-                edo: self.grid_edo.clone(), ref_midi: self.grid_ref_midi.clone(), ref_hz: self.grid_ref_pitch.clone(), horiz_step: self.grid_horiz.clone(),
+                edo: self.grid_edo.clone(), ref_hz: self.grid_ref_pitch.clone(), horiz_step: self.grid_horiz.clone(),
                 capo: self.grid_capo.clone(), octave: self.grid_octave.clone(), unequal_frets_on: self.grid_unequal_toggle,
                 unequal_frets: self.grid_unequal.to_vec(), open_strings: self.grid_open.to_vec(),
             },
@@ -507,16 +549,15 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::Channel(i) if i < 15 => Focus::Channel(i + 1),
             Focus::GridUnequal(8) | Focus::GridOctave | Focus::GridRefPitch | Focus::GridUnequalToggle | Focus::Interval => Focus::Notepad,
             Focus::Divisions => Focus::Interval,
-            Focus::GridOpen(0) => if sweeten_locked { Focus::GridRefMidi } else { Focus::GridModeToggle },
-            Focus::GridModeToggle => if sweeten_locked || ui_state.grid_is_ji { Focus::GridRefMidi } else { Focus::GridEdo },
-            Focus::GridEdo => Focus::GridRefMidi,
-            Focus::GridRefMidi => Focus::GridRefPitch,
+            Focus::GridOpen(0) => if sweeten_locked { Focus::GridRefPitch } else { Focus::GridModeToggle },
+            Focus::GridModeToggle => if sweeten_locked || ui_state.grid_is_ji { Focus::GridRefPitch } else { Focus::GridEdo },
+            Focus::GridEdo => Focus::GridRefPitch,
             Focus::GridHoriz => Focus::GridCapo,
             Focus::GridCapo => Focus::GridOctave,
             Focus::GridUnequal(i) if i < 8 => Focus::GridUnequal(i + 1),
             Focus::GridOpen(1) => if ui_state.grid_unequal_toggle {Focus::GridCapo} else {Focus::GridHoriz},
             Focus::GridOpen(3) => Focus::GridUnequalToggle,
-            Focus::GridOpen(4) if ui_state.grid_unequal_toggle => if sweeten_locked { Focus::GridRefMidi } else if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo },
+            Focus::GridOpen(4) if ui_state.grid_unequal_toggle => if sweeten_locked { Focus::GridRefPitch } else if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo },
             Focus::GridOpen(i) if i > 3 => Focus::GridUnequalToggle,
             Focus::SweetenToggle => Focus::SweetenStrength,
             Focus::SweetenStrength => Focus::SweetenCentering,
@@ -537,10 +578,9 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::Channel(i) if i > 0 => Focus::Channel(i - 1),
             Focus::Notepad => Focus::Divisions, 
             Focus::Interval => Focus::Divisions,
-            Focus::GridRefMidi => if sweeten_locked { Focus::GridOpen(0) } else if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo },
             Focus::GridEdo => Focus::GridModeToggle,
             Focus::GridModeToggle => Focus::GridOpen(0),
-            Focus::GridRefPitch => Focus::GridRefMidi,
+            Focus::GridRefPitch => if sweeten_locked { Focus::GridOpen(0) } else if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo },
             Focus::GridHoriz => Focus::GridOpen(1),
             Focus::GridCapo => if ui_state.grid_unequal_toggle {Focus::GridOpen(1)} else {Focus::GridHoriz},
             Focus::GridOctave => Focus::GridCapo,
@@ -561,9 +601,8 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::Divisions | Focus::Interval => Focus::Channel(0),
             Focus::GridModeToggle => Focus::Divisions,
             Focus::GridEdo => Focus::Divisions,
-            Focus::GridRefMidi => Focus::Interval,
             Focus::GridRefPitch => Focus::Interval,
-            Focus::GridCapo => if ui_state.grid_unequal_toggle {Focus::GridOpen(1)} else {Focus::GridRefMidi},
+            Focus::GridCapo => if ui_state.grid_unequal_toggle {Focus::GridOpen(1)} else {Focus::GridRefPitch},
             Focus::GridOctave => Focus::GridRefPitch,
             Focus::Channel(_) => Focus::Input,
             Focus::CommandInput => Focus::SweetenInput3,
@@ -582,7 +621,7 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::GridOpen(0) => Focus::Divisions,
             Focus::GridUnequal(_) => Focus::GridUnequalToggle,
             Focus::GridUnequalToggle => if ui_state.grid_unequal_toggle {
-                if sweeten_locked { Focus::GridRefMidi } else if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo }
+                if sweeten_locked { Focus::GridRefPitch } else if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo }
             } else { Focus::GridHoriz },
             Focus::Notepad => Focus::Channel(0), 
             _ => current,
@@ -598,8 +637,7 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::GridCapo => Focus::GridUnequalToggle,
             Focus::GridOctave => Focus::GridUnequalToggle,
             Focus::Divisions => Focus::GridOpen(0),
-            Focus::Interval => Focus::GridRefMidi,
-            Focus::GridRefMidi => Focus::GridCapo,
+            Focus::Interval => Focus::GridRefPitch,
             Focus::GridRefPitch => Focus::GridOctave,
             Focus::GridUnequalToggle => if ui_state.grid_unequal_toggle {Focus::GridUnequal(0)} else {Focus::SweetenToggle},
             Focus::GridUnequal(_) => Focus::SweetenToggle,
@@ -729,10 +767,9 @@ fn render_grid_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiState, 
         g_row1.extend(render_labeled("  EDO: ", 2)); 
         g_row1.push(fmt_box(ui_state, Focus::GridEdo, &ui_state.grid_edo));
     } else {
-        g_row1.push(Span::raw("             ")); // Pad width to align Ref MIDI
+        g_row1.push(Span::raw("             ")); // Pad width to align Ref Hz
     }
 
-    g_row1.extend(render_labeled("  Ref MIDI: ", 2)); g_row1.push(fmt_box(ui_state, Focus::GridRefMidi, &ui_state.grid_ref_midi));
     g_row1.extend(render_labeled("  Ref Hz: ", 7)); g_row1.push(fmt_box(ui_state, Focus::GridRefPitch, &ui_state.grid_ref_pitch));
     
     let mut g_row2 = vec![];
@@ -822,11 +859,10 @@ fn render_sweetener_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiSt
         focus_style(Focus::SweetenOddLimit)
     };
     let input_str = match ui_state.sweeten_input_mode {
-        EdostepInputMode::GuitarGrid => "[GtrGrid ]",
-        EdostepInputMode::Linear41 => "[Linear41]",
-        EdostepInputMode::QuantizeCurrentTuning => "[Quantize]",
-        EdostepInputMode::KiteGuitar => "[KiteGtr ]",
-        EdostepInputMode::QuarterFifth => "[QtrFifth]",
+        EdostepInputMode::QtrFifths => "[QtrFifths   ]",
+        EdostepInputMode::VMaj3rdsKite => "[vMaj3rdsKite]",
+        EdostepInputMode::FourthsFull41 => "[4thsFull41  ]",
+        EdostepInputMode::GuitarGrid => "[GtrGrid     ]",
     };
     let lookback_str = if ui_state.is_editing_sweeten_lookback {
         format!("<{}_>", ui_state.sweeten_lookback_input)
@@ -835,7 +871,7 @@ fn render_sweetener_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiSt
     };
 
     let mut row1 = vec![];
-    row1.extend(render_labeled("SWeeten: ", 1));
+    row1.extend(render_labeled("Sweeten: ", 1));
     row1.push(Span::styled(toggle_str, focus_style(Focus::SweetenToggle)));
     row1.push(Span::raw("  Strength: "));
     row1.push(Span::styled(strength_str, strength_style));
@@ -847,11 +883,11 @@ fn render_sweetener_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiSt
     let row2 = vec![
         Span::raw("Meantone: "),
         Span::styled(meantone_str, focus_style(Focus::SweetenMeantone)),
-        Span::raw("  OddLim: "),
+        Span::raw(" OddLim: "),
         Span::styled(odd_str, odd_style),
-        Span::raw("  Input: "),
+        Span::raw(" Grid Map: "),
         Span::styled(input_str, focus_style(Focus::SweetenInputMode)),
-        Span::raw("  Lookback: "),
+        Span::raw(" Lookback: "),
         Span::styled(lookback_str, focus_style(Focus::SweetenLookbackMs)),
         Span::raw("ms"),
     ];
@@ -1150,8 +1186,7 @@ pub fn run_tui(
                                 'n' => Some(Focus::Interval),
                                 'm' => if ui_state.is_sweeten_active() { None } else { Some(Focus::GridModeToggle) },
                                 'e' => if ui_state.is_sweeten_active() || ui_state.grid_is_ji { None } else { Some(Focus::GridEdo) },
-                                'r' => Some(Focus::GridRefMidi),
-                                'z' => Some(Focus::GridRefPitch),
+                                'r' | 'z' => Some(Focus::GridRefPitch),
                                 'h' => Some(Focus::GridHoriz),
                                 'a' => Some(Focus::GridCapo),
                                 'v' => Some(Focus::GridOctave),
@@ -1389,7 +1424,7 @@ pub fn run_tui(
                             KeyCode::Char(c) => {
                                 if ui_state.clear_grid {
                                     match ui_state.focus {
-                                        Focus::GridEdo => ui_state.grid_edo.clear(), Focus::GridRefMidi => ui_state.grid_ref_midi.clear(),
+                                        Focus::GridEdo => ui_state.grid_edo.clear(),
                                         Focus::GridRefPitch => ui_state.grid_ref_pitch.clear(), Focus::GridHoriz => ui_state.grid_horiz.clear(),
                                         Focus::GridCapo => ui_state.grid_capo.clear(), Focus::GridOctave => ui_state.grid_octave.clear(),
                                         Focus::GridOpen(i) => ui_state.grid_open[i].clear(), Focus::GridUnequal(i) => ui_state.grid_unequal[i].clear(),
@@ -1398,7 +1433,7 @@ pub fn run_tui(
                                     ui_state.clear_grid = false;
                                 }
                                 match ui_state.focus {
-                                    Focus::GridEdo => ui_state.grid_edo.push(c), Focus::GridRefMidi => ui_state.grid_ref_midi.push(c),
+                                    Focus::GridEdo => ui_state.grid_edo.push(c),
                                     Focus::GridRefPitch => ui_state.grid_ref_pitch.push(c), Focus::GridHoriz => ui_state.grid_horiz.push(c),
                                     Focus::GridCapo => ui_state.grid_capo.push(c), Focus::GridOctave => ui_state.grid_octave.push(c),
                                     Focus::GridOpen(i) => ui_state.grid_open[i].push(c), Focus::GridUnequal(i) => ui_state.grid_unequal[i].push(c),
@@ -1407,7 +1442,7 @@ pub fn run_tui(
                             }
                             KeyCode::Backspace => {
                                 match ui_state.focus {
-                                    Focus::GridEdo => { ui_state.grid_edo.pop(); }, Focus::GridRefMidi => { ui_state.grid_ref_midi.pop(); },
+                                    Focus::GridEdo => { ui_state.grid_edo.pop(); },
                                     Focus::GridRefPitch => { ui_state.grid_ref_pitch.pop(); }, Focus::GridHoriz => { ui_state.grid_horiz.pop(); },
                                     Focus::GridCapo => { ui_state.grid_capo.pop(); }, Focus::GridOctave => { ui_state.grid_octave.pop(); },
                                     Focus::GridOpen(i) => { ui_state.grid_open[i].pop(); }, Focus::GridUnequal(i) => { ui_state.grid_unequal[i].pop(); },
@@ -1495,7 +1530,7 @@ pub fn run_tui(
                                             ui_state.is_editing_grid = true; ui_state.clear_grid = true;
                                         }
                                     }
-                                    Focus::GridRefMidi | Focus::GridRefPitch | Focus::GridHoriz | Focus::GridCapo | Focus::GridOctave | Focus::GridOpen(_) | Focus::GridUnequal(_) => {
+                                    Focus::GridRefPitch | Focus::GridHoriz | Focus::GridCapo | Focus::GridOctave | Focus::GridOpen(_) | Focus::GridUnequal(_) => {
                                         ui_state.is_editing_grid = true; ui_state.clear_grid = true;
                                     }
                                     Focus::GridUnequalToggle => {
@@ -1558,11 +1593,10 @@ pub fn run_tui(
                                     }
                                     Focus::SweetenInputMode => {
                                         ui_state.sweeten_input_mode = match ui_state.sweeten_input_mode {
-                                            EdostepInputMode::GuitarGrid => EdostepInputMode::Linear41,
-                                            EdostepInputMode::Linear41 => EdostepInputMode::QuantizeCurrentTuning,
-                                            EdostepInputMode::QuantizeCurrentTuning => EdostepInputMode::KiteGuitar,
-                                            EdostepInputMode::KiteGuitar => EdostepInputMode::QuarterFifth,
-                                            EdostepInputMode::QuarterFifth => EdostepInputMode::GuitarGrid,
+                                            EdostepInputMode::QtrFifths => EdostepInputMode::VMaj3rdsKite,
+                                            EdostepInputMode::VMaj3rdsKite => EdostepInputMode::FourthsFull41,
+                                            EdostepInputMode::FourthsFull41 => EdostepInputMode::GuitarGrid,
+                                            EdostepInputMode::GuitarGrid => EdostepInputMode::QtrFifths,
                                         };
                                         ui_state.apply_sweetener_change(state_mutex.clone(), true, false);
                                     }

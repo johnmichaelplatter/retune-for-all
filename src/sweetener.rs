@@ -26,16 +26,18 @@ pub enum SweetenScaling {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EdostepInputMode {
-    /// Uses the Guitar Grid panel's open strings, frets, capo, and octave locked to 41-EDO
+    /// Quarter-Fifths 41-EDO grid preset (horiz_step 6, capo 4, open_strings 4..-3)
+    #[serde(alias = "QuarterFifth")]
+    QtrFifths,
+    /// vMaj3rds Kite Guitar 41-EDO grid preset (horiz_step 2, capo 0, open_strings 13..-78)
+    #[serde(alias = "KiteGuitar")]
+    VMaj3rdsKite,
+    /// 4ths Full 41-EDO grid preset (horiz_step 1, capo 0, open_strings 53..-66)
+    #[serde(alias = "Linear41")]
+    FourthsFull41,
+    /// Uses the user's 41-EDO Guitar Grid panel settings
+    #[serde(alias = "QuantizeCurrentTuning")]
     GuitarGrid,
-    /// 1 MIDI semitone = 1 step of 41-EDO centered on ref_midi
-    Linear41,
-    /// Quantizes the current static MidiState::tuning[note] Hz to the nearest 41-EDO step
-    QuantizeCurrentTuning,
-    /// Isomorphic Kite Guitar mapping (row +13, col +2) for grid controllers
-    KiteGuitar,
-    /// Isomorphic Quarter-Fifth mapping (row +1, col +6) for grid controllers
-    QuarterFifth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +73,7 @@ impl Default for SweetenerConfig {
             temper_meantone: true,
             odd_limit: 21,
             lookback_ms: 100,
-            input_mode: EdostepInputMode::Linear41,
+            input_mode: EdostepInputMode::QtrFifths,
             ref_midi: 69,
             ref_hz: 440.0,
         }
