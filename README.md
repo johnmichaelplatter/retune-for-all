@@ -85,7 +85,7 @@ _Note: This mapping currently assumes MIDI note 0 is at the top left of the grid
 
 ### 4. Sweetkeys (41-EDO Adaptive Just Intonation)
 
-An algorithm invented by Kite Giedraitis, **Sweetkeys** dynamically re-bends all sounding voices from 41-EDO into Just Intonation based on the notes currently being played. 41 EDO has excellent resolution for defining chords of 13-limit Just Intonation, and Sweetkeys leverages this fact to allow the player to "think" in an EDO while tuning chords in JI. 
+An algorithm invented by Kite Giedraitis, **Sweetkeys** dynamically re-bends all sounding voices from 41-EDO into Just Intonation based on the notes currently being played (read more [here](https://en.xen.wiki/w/User:TallKite/SweetKeys)). 41 EDO has excellent resolution for defining chords of 13-limit Just Intonation, and Sweetkeys leverages this fact to allow the player to "think" in an EDO while tuning chords in JI. 
 
 * **Hotkey:** Press `w`, `Enter` to toggle **SWeeten** `ON`/`OFF`.
 * **Guitar Grid Integration:** While **SWeeten** is `ON`, the Guitar Grid's EDO is locked to `41`, while its open strings (`S1`–`S8`), horizontal steps / unequal frets, capo, octave, and reference pitch can define your grid controller layout. Turn **SWeeten** `OFF` to return to standard Guitar Grid mode. 
