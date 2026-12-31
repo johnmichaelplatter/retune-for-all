@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::midi::MidiState;
+use crate::arp::ArpConfig;
+use crate::midi::{MidiState, resync_arp_held_sweetener};
 use crate::sweetener::{
     CenteringMethod, EDO, EdostepInputMode, SweetenScaling, SweetenerConfig, SweetenerTables,
 };
@@ -155,6 +156,8 @@ pub struct Preset {
     pub file: PresetFile,
     #[serde(default)]
     pub sweetened_41: Option<PresetSweetened41>,
+    #[serde(default)]
+    pub arp: Option<ArpConfig>,
 }
 
 pub type PresetsConfig = BTreeMap<String, Preset>;
@@ -281,6 +284,7 @@ pub fn apply_sweetened_41_tuning(
     state.last_note_on_time = None;
     state.last_note_on_edostep = None;
     state.last_sweeten_summary = "Ready (41-EDO)".to_string();
+    resync_arp_held_sweetener(&mut state);
 
     Ok(summary)
 }
@@ -410,6 +414,7 @@ pub fn apply_sweetened_41_grid_tuning(
     state.last_note_on_time = None;
     state.last_note_on_edostep = None;
     state.last_sweeten_summary = "Ready (41-EDO Grid)".to_string();
+    resync_arp_held_sweetener(&mut state);
 
     Ok(format!(
         "Applied Sweetkeys (41 EDO) Guitar Grid (Capo {}, +{} / +{}, Oct {}, {:.2} Hz)",

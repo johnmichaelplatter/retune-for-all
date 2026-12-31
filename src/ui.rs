@@ -16,9 +16,13 @@ use ratatui::{
 use ratatui_textarea::TextArea;
 use tui_menu::{Menu, MenuItem, MenuState, MenuEvent};
 
+use crate::arp::{
+    ArpConfig, ArpDivision, ArpMode, ArpTimingMode, MAX_BPM, MAX_OCTAVES, MAX_RATE_MS, MIN_BPM,
+    MIN_RATE_MS,
+};
 use crate::midi::{
-    MidiState, rebend_active_voices, recompute_sweetening, send_mpe_configuration,
-    toggle_sweetener_latch,
+    MidiState, rebend_active_voices, recompute_sweetening, send_mpe_configuration, set_arp_config,
+    set_latch_enabled, toggle_sweetener_latch,
 };
 use crate::sweetener::{
     CenteringMethod, EdostepInputMode, MAX_ODD_LIMIT, MIN_ODD_LIMIT, SweetenScaling,
@@ -47,6 +51,9 @@ pub enum Focus {
     SweetenToggle, SweetenStrength, SweetenCentering, SweetenScaling,
     SweetenMeantone, SweetenOddLimit, SweetenInputMode, SweetenLookbackMs,
     SweetenInput2, SweetenHorzOffset2, SweetenInput3, SweetenHorzOffset3,
+    ArpToggle, ArpTimingToggle, ArpRateValue, ArpDivision, ArpTriplet, ArpDotted,
+    ArpMode, ArpOctave,
+    LatchToggle,
     CommandInput, Notepad,
 }
 
@@ -116,6 +123,24 @@ pub struct UiState {
     pub clear_sweeten_offset_3: bool,
     pub sweeten_ref_midi: u8,
     pub sweeten_ref_hz: f32,
+
+    pub arp_enabled: bool,
+    pub arp_timing_mode: ArpTimingMode,
+    pub arp_bpm_input: String,
+    pub arp_ms_input: String,
+    pub is_editing_arp_rate: bool,
+    pub clear_arp_rate: bool,
+    pub arp_division: ArpDivision,
+    pub is_editing_arp_division: bool,
+    pub arp_triplet: bool,
+    pub arp_dotted: bool,
+    pub arp_mode: ArpMode,
+    pub is_editing_arp_mode: bool,
+    pub arp_octave_input: String,
+    pub is_editing_arp_octave: bool,
+    pub clear_arp_octave: bool,
+
+    pub latch_enabled: bool,
 }
 
 impl Default for UiState {
@@ -197,6 +222,24 @@ impl Default for UiState {
             clear_sweeten_offset_3: false,
             sweeten_ref_midi: 69,
             sweeten_ref_hz: 440.0,
+
+            arp_enabled: false,
+            arp_timing_mode: ArpTimingMode::Tempo,
+            arp_bpm_input: "120".to_string(),
+            arp_ms_input: "250".to_string(),
+            is_editing_arp_rate: false,
+            clear_arp_rate: false,
+            arp_division: ArpDivision::Eighth,
+            is_editing_arp_division: false,
+            arp_triplet: false,
+            arp_dotted: false,
+            arp_mode: ArpMode::Up,
+            is_editing_arp_mode: false,
+            arp_octave_input: "0".to_string(),
+            is_editing_arp_octave: false,
+            clear_arp_octave: false,
+
+            latch_enabled: false,
         }
     }
 }
@@ -204,6 +247,48 @@ impl Default for UiState {
 impl UiState {
     pub fn is_sweeten_active(&self) -> bool {
         self.active_tuning_mode == "sweetened_41"
+    }
+
+    pub fn build_arp_config(&self) -> ArpConfig {
+        let bpm = self
+            .arp_bpm_input
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_BPM, MAX_BPM))
+            .unwrap_or(120.0);
+        let rate_ms = self
+            .arp_ms_input
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_RATE_MS, MAX_RATE_MS))
+            .unwrap_or(250.0);
+        let octaves = self
+            .arp_octave_input
+            .trim()
+            .parse::<u8>()
+            .map(|v| v.min(MAX_OCTAVES))
+            .unwrap_or(0);
+        ArpConfig {
+            enabled: self.arp_enabled,
+            timing_mode: self.arp_timing_mode,
+            bpm,
+            division: self.arp_division,
+            triplet: self.arp_triplet,
+            dotted: self.arp_dotted,
+            rate_ms,
+            mode: self.arp_mode,
+            octaves,
+        }
+    }
+
+    fn apply_arp_change(&mut self, state_mutex: Arc<Mutex<MidiState>>) {
+        let cfg = self.build_arp_config();
+        let mut s = state_mutex.lock().unwrap();
+        set_arp_config(&mut s, cfg);
     }
 
     pub fn build_sweetener_config(&self) -> SweetenerConfig {
@@ -431,10 +516,25 @@ impl UiState {
                 conn_changed = true;
             }
 
+            if let Some(ref arp) = preset.arp {
+                self.arp_enabled = arp.enabled;
+                self.arp_timing_mode = arp.timing_mode;
+                self.arp_bpm_input = format_compact_float(arp.bpm.clamp(MIN_BPM, MAX_BPM));
+                self.arp_ms_input = format_compact_float(arp.rate_ms.clamp(MIN_RATE_MS, MAX_RATE_MS));
+                self.arp_division = arp.division;
+                self.arp_triplet = arp.triplet;
+                self.arp_dotted = arp.dotted;
+                self.arp_mode = arp.mode;
+                self.arp_octave_input = arp.octaves.min(MAX_OCTAVES).to_string();
+            }
+
             let mut s = state_mutex.lock().unwrap();
             s.pitch_bend_range = preset.pb_range;
             s.is_mpe = preset.output_type.to_lowercase().contains("mpe");
             for i in 0..16 { s.channel_enabled[i] = preset.channels_out.contains(&(i + 1)); }
+            if preset.arp.is_some() {
+                set_arp_config(&mut s, self.build_arp_config());
+            }
             drop(s);
             
             self.active_tuning_mode = preset.active.clone();
@@ -503,6 +603,7 @@ impl UiState {
             },
             file: crate::tuning::PresetFile { scl: self.scl_textarea.lines().join("\n"), kbm: self.kbm_textarea.lines().join("\n") },
             sweetened_41: Some(s41_preset),
+            arp: Some(self.build_arp_config()),
         };
         
         self.presets.insert(preset_key.to_string(), new_preset);
@@ -531,6 +632,17 @@ pub fn render_labeled(text: &str, hotkey_idx: usize) -> Vec<Span<'_>> {
     ]
 }
 
+fn format_compact_float(val: f32) -> String {
+    if (val - val.round()).abs() < 1e-4 {
+        format!("{}", val.round() as i32)
+    } else {
+        format!("{:.2}", val)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
 fn fmt_box<'a>(ui_state: &'a UiState, focus: Focus, val: &'a str) -> Span<'a> {
     let is_focused = ui_state.focus == focus;
     let text = if ui_state.is_editing_grid && is_focused { format!("<{}_>", val) } else { format!("[{}]", val) };
@@ -540,6 +652,7 @@ fn fmt_box<'a>(ui_state: &'a UiState, focus: Focus, val: &'a str) -> Span<'a> {
 
 fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
     let sweeten_locked = ui_state.is_sweeten_active();
+    let arp_tempo = ui_state.arp_timing_mode == ArpTimingMode::Tempo;
     match direction {
         "Right" => match current {
             Focus::Input => Focus::Output,
@@ -568,6 +681,12 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::SweetenInputMode => Focus::SweetenLookbackMs,
             Focus::SweetenInput2 => Focus::SweetenHorzOffset2,
             Focus::SweetenInput3 => Focus::SweetenHorzOffset3,
+            Focus::ArpToggle => Focus::ArpTimingToggle,
+            Focus::ArpTimingToggle => Focus::ArpRateValue,
+            Focus::ArpDivision => Focus::ArpTriplet,
+            Focus::ArpTriplet => Focus::ArpDotted,
+            Focus::ArpMode => Focus::ArpOctave,
+            Focus::LatchToggle => Focus::ArpToggle,
             _ => current,
         },
         "Left" => match current {
@@ -595,6 +714,13 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::SweetenLookbackMs => Focus::SweetenInputMode,
             Focus::SweetenHorzOffset2 => Focus::SweetenInput2,
             Focus::SweetenHorzOffset3 => Focus::SweetenInput3,
+            Focus::LatchToggle => Focus::SweetenHorzOffset3,
+            Focus::ArpToggle | Focus::ArpDivision | Focus::ArpMode => Focus::LatchToggle,
+            Focus::ArpTimingToggle => Focus::ArpToggle,
+            Focus::ArpRateValue => Focus::ArpTimingToggle,
+            Focus::ArpTriplet => Focus::ArpDivision,
+            Focus::ArpDotted => Focus::ArpTriplet,
+            Focus::ArpOctave => Focus::ArpMode,
             _ => current,
         },
         "Up" => match current {
@@ -623,12 +749,19 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::GridUnequalToggle => if ui_state.grid_unequal_toggle {
                 if sweeten_locked { Focus::GridRefPitch } else if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo }
             } else { Focus::GridHoriz },
-            Focus::Notepad => Focus::Channel(0), 
+            Focus::Notepad => Focus::Channel(0),
+            Focus::LatchToggle => Focus::SweetenHorzOffset3,
+            Focus::ArpToggle | Focus::ArpTimingToggle | Focus::ArpRateValue => Focus::Notepad,
+            Focus::ArpDivision => Focus::ArpToggle,
+            Focus::ArpTriplet => Focus::ArpTimingToggle,
+            Focus::ArpDotted => Focus::ArpRateValue,
+            Focus::ArpMode => if arp_tempo { Focus::ArpDivision } else { Focus::ArpToggle },
+            Focus::ArpOctave => if arp_tempo { Focus::ArpDotted } else { Focus::ArpRateValue },
             _ => current,
         },
         "Down" => match current {
             Focus::Input | Focus::Output | Focus::Mode | Focus::PitchBend | Focus::Channel(_) => Focus::Divisions,
-            Focus::Notepad => Focus::CommandInput,
+            Focus::Notepad => Focus::ArpToggle,
             Focus::GridModeToggle => if ui_state.grid_unequal_toggle {Focus::GridUnequalToggle} else {Focus::GridHoriz},
             Focus::GridEdo => if ui_state.grid_unequal_toggle {Focus::GridUnequalToggle} else {Focus::GridHoriz},
             Focus::GridOpen(i) if i < 7 => Focus::GridOpen(i + 1),
@@ -650,6 +783,13 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::SweetenInput2 => Focus::SweetenInput3,
             Focus::SweetenHorzOffset2 => Focus::SweetenHorzOffset3,
             Focus::SweetenInput3 | Focus::SweetenHorzOffset3 => Focus::CommandInput,
+            Focus::LatchToggle => Focus::CommandInput,
+            Focus::ArpToggle => if arp_tempo { Focus::ArpDivision } else { Focus::ArpMode },
+            Focus::ArpTimingToggle => if arp_tempo { Focus::ArpTriplet } else { Focus::ArpMode },
+            Focus::ArpRateValue => if arp_tempo { Focus::ArpDotted } else { Focus::ArpOctave },
+            Focus::ArpDivision | Focus::ArpTriplet => Focus::ArpMode,
+            Focus::ArpDotted => Focus::ArpOctave,
+            Focus::ArpMode | Focus::ArpOctave => Focus::CommandInput,
             _ => current,
         },
         _ => current,
@@ -977,11 +1117,171 @@ fn render_file_panel(f: &mut Frame, ui_state: &UiState, area: Rect) {
         .divider("|");
     f.render_widget(tabs, file_splits[0]);
 
-    let btn_text = " Load .scl/.kbm (Shift+L)  Clear .scl (Shift+C)  Clear .kbm (Shift+K) ";
+    let btn_text = " Load .scl/.kbm (Shift+O)  Clear .scl (Shift+C)  Clear .kbm (Shift+K) ";
     f.render_widget(Paragraph::new(btn_text), file_splits[1]);
 
     if ui_state.active_file_tab == 0 { f.render_widget(&ui_state.scl_textarea, file_splits[2]); } 
     else { f.render_widget(&ui_state.kbm_textarea, file_splits[2]); }
+}
+
+fn render_latch_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiState, area: Rect) {
+    let is_active = ui_state.latch_enabled;
+    let border_color = if is_active { Color::Cyan } else { Color::Green };
+    let toggle_style = if ui_state.focus == Focus::LatchToggle {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    let toggle_str = if is_active { "[ON ]" } else { "[OFF]" };
+    let sust_count = midi_state.latched_sustained_count();
+    let status_line = if is_active {
+        Line::from(Span::styled(
+            format!("Sust: {}", sust_count),
+            Style::default().fg(Color::Cyan),
+        ))
+    } else {
+        Line::from(Span::styled("Shift+L", Style::default().fg(Color::DarkGray)))
+    };
+
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::raw(""),
+            Line::from(vec![
+                Span::raw("Latch: "),
+                Span::styled(toggle_str, toggle_style),
+            ]),
+            Line::raw(""),
+            status_line,
+        ])
+        .block(
+            Block::default()
+                .title(" Latch ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border_color)),
+        ),
+        area,
+    );
+}
+
+fn render_arp_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiState, area: Rect) {
+    let is_active = ui_state.arp_enabled;
+    let border_color = if is_active { Color::Cyan } else { Color::Green };
+    let title = if is_active {
+        " Arp (Active | Shift+A) "
+    } else {
+        " Arp (Shift+A) "
+    };
+
+    let focus_style = |target: Focus| {
+        if ui_state.focus == target {
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        }
+    };
+
+    let toggle_str = if is_active { "[ON ]" } else { "[OFF]" };
+    let is_tempo = ui_state.arp_timing_mode == ArpTimingMode::Tempo;
+    let timing_str = if is_tempo { "[Tempo]" } else { "[Ms   ]" };
+    let rate_buf = if is_tempo {
+        &ui_state.arp_bpm_input
+    } else {
+        &ui_state.arp_ms_input
+    };
+    let rate_str = if ui_state.is_editing_arp_rate {
+        format!("<{}_>", rate_buf)
+    } else {
+        format!("[{}]", rate_buf)
+    };
+
+    let row1 = vec![
+        Span::raw("Arpeggiate: "),
+        Span::styled(toggle_str, focus_style(Focus::ArpToggle)),
+        Span::raw("  "),
+        Span::styled(timing_str, focus_style(Focus::ArpTimingToggle)),
+        Span::raw(" "),
+        Span::styled(rate_str, focus_style(Focus::ArpRateValue)),
+    ];
+
+    let step_ms = ui_state.build_arp_config().step_duration_ms();
+    let row2 = if is_tempo {
+        let div_str = if ui_state.is_editing_arp_division {
+            format!("<{}>", ui_state.arp_division.label())
+        } else {
+            format!("[{}]", ui_state.arp_division.label())
+        };
+        let div_style = if ui_state.is_editing_arp_division {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            focus_style(Focus::ArpDivision)
+        };
+        let trip_str = if ui_state.arp_triplet { "[x]" } else { "[ ]" };
+        let dot_str = if ui_state.arp_dotted { "[x]" } else { "[ ]" };
+        vec![
+            Span::raw("Div:"),
+            Span::styled(div_str, div_style),
+            Span::raw(" Triplet:"),
+            Span::styled(trip_str, focus_style(Focus::ArpTriplet)),
+            Span::raw(" Dotted:"),
+            Span::styled(dot_str, focus_style(Focus::ArpDotted)),
+        ]
+    } else {
+        vec![Span::styled(
+            format!("Interval: {:.1} ms between notes", step_ms),
+            Style::default().fg(Color::DarkGray),
+        )]
+    };
+
+    let mode_str = if ui_state.is_editing_arp_mode {
+        format!("<{}>", ui_state.arp_mode.label())
+    } else {
+        format!("[{}]", ui_state.arp_mode.label())
+    };
+    let mode_style = if ui_state.is_editing_arp_mode {
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        focus_style(Focus::ArpMode)
+    };
+    let oct_str = if ui_state.is_editing_arp_octave {
+        format!("<{}_>", ui_state.arp_octave_input)
+    } else {
+        format!("[{}]", ui_state.arp_octave_input)
+    };
+    let row3 = vec![
+        Span::raw("Arp Mode: "),
+        Span::styled(mode_str, mode_style),
+        Span::raw("  Oct: "),
+        Span::styled(oct_str, focus_style(Focus::ArpOctave)),
+    ];
+
+    let held_count = midi_state.arp_runtime.held_notes.len();
+    let status_text = if is_active {
+        format!("Held: {} | Step: {:.1}ms", held_count, step_ms)
+    } else {
+        "Inactive".to_string()
+    };
+    let status_style = if is_active {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let row4 = vec![Span::raw("Status: "), Span::styled(status_text, status_style)];
+
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(row1),
+            Line::from(row2),
+            Line::from(row3),
+            Line::from(row4),
+        ])
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border_color)),
+        ),
+        area,
+    );
 }
 
 fn render_logs_panel(f: &mut Frame, ui_state: &UiState, area: Rect) {
@@ -1021,7 +1321,7 @@ pub fn run_tui(
                     Constraint::Length(7),
                     Constraint::Length(3),
                     Constraint::Min(20),
-                    Constraint::Length(5),
+                    Constraint::Length(6),
                     Constraint::Length(3)
                 ].as_ref())
                 .split(f.area());
@@ -1033,6 +1333,15 @@ pub fn run_tui(
                     Constraint::Percentage(42),
                 ].as_ref())
                 .split(main_chunks[2]);
+
+            let bottom_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Min(20),
+                    Constraint::Length(14),
+                    Constraint::Percentage(42),
+                ].as_ref())
+                .split(main_chunks[3]);
 
             let left_chunks = Layout::default()
                 .direction(Direction::Vertical)
@@ -1051,7 +1360,9 @@ pub fn run_tui(
             render_grid_panel(f, ui_state, &midi_state, left_chunks[1]);
             render_sweetener_panel(f, ui_state, &midi_state, left_chunks[2]);
             render_file_panel(f, ui_state, middle_chunks[1]);
-            render_logs_panel(f, ui_state, main_chunks[3]);
+            render_logs_panel(f, ui_state, bottom_chunks[0]);
+            render_latch_panel(f, ui_state, &midi_state, bottom_chunks[1]);
+            render_arp_panel(f, ui_state, &midi_state, bottom_chunks[2]);
             render_command_panel(f, ui_state, main_chunks[4]);
 
             // Draw the Menu on top of everything if active
@@ -1107,6 +1418,10 @@ pub fn run_tui(
                             && !ui_state.is_editing_sweeten_odd_limit
                             && !ui_state.is_editing_sweeten_offset_2
                             && !ui_state.is_editing_sweeten_offset_3
+                            && !ui_state.is_editing_arp_rate
+                            && !ui_state.is_editing_arp_division
+                            && !ui_state.is_editing_arp_mode
+                            && !ui_state.is_editing_arp_octave
                             && !ui_state.is_menu_active
                             && !ui_state.is_editing_pb
                             && !ui_state.is_typing_in_notepad
@@ -1114,7 +1429,23 @@ pub fn run_tui(
                             match c {
                                 'P' => { ui_state.pending_action = Some('P'); ui_state.logs.push("Press 1-9 to LOAD, or any other key to cancel.".to_string()); continue; }
                                 'S' => { ui_state.pending_action = Some('S'); ui_state.logs.push("Press 1-9 to SAVE, or any other key to cancel.".to_string()); continue; }
+                                'A' => {
+                                    ui_state.arp_enabled = !ui_state.arp_enabled;
+                                    ui_state.apply_arp_change(state_mutex.clone());
+                                    let status = if ui_state.arp_enabled { "ON" } else { "OFF" };
+                                    ui_state.logs.push(format!("Arpeggiate {}.", status));
+                                    ui_state.focus = Focus::ArpToggle;
+                                    continue;
+                                }
                                 'L' => {
+                                    ui_state.latch_enabled = !ui_state.latch_enabled;
+                                    set_latch_enabled(&mut state_mutex.lock().unwrap(), ui_state.latch_enabled);
+                                    let status = if ui_state.latch_enabled { "ON" } else { "OFF" };
+                                    ui_state.logs.push(format!("Latch {}.", status));
+                                    ui_state.focus = Focus::LatchToggle;
+                                    continue;
+                                }
+                                'O' => {
                                     disable_raw_mode()?; execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
                                     let scl_path = prompt_input("Enter path to .scl file (or Drag & Drop): ");
                                     let kbm_path = prompt_input("Enter path to .kbm file (or Drag & Drop, press Enter for default): ");
@@ -1193,7 +1524,7 @@ pub fn run_tui(
                                 'u' => Some(Focus::GridUnequalToggle),
                                 's' => Some(Focus::GridOpen(0)),
                                 'w' => Some(Focus::SweetenToggle),
-                                'f' => Some(Focus::Notepad), 
+                                'f' => Some(Focus::Notepad),
                                 'q' if ui_state.focus != Focus::CommandInput => Some(Focus::CommandInput), 
                                 _ => None,
                             };
@@ -1304,6 +1635,110 @@ pub fn run_tui(
                             KeyCode::Esc => {
                                 ui_state.is_editing_sweeten_offset_2 = false;
                                 ui_state.is_editing_sweeten_offset_3 = false;
+                            }
+                            _ => {}
+                        }
+                    } else if ui_state.is_editing_arp_rate {
+                        let is_tempo = ui_state.arp_timing_mode == ArpTimingMode::Tempo;
+                        let buf = if is_tempo {
+                            &mut ui_state.arp_bpm_input
+                        } else {
+                            &mut ui_state.arp_ms_input
+                        };
+                        match key.code {
+                            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' => {
+                                if ui_state.clear_arp_rate {
+                                    buf.clear();
+                                    ui_state.clear_arp_rate = false;
+                                }
+                                if (c != '.' || !buf.contains('.')) && buf.len() < 7 {
+                                    buf.push(c);
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                ui_state.clear_arp_rate = false;
+                                buf.pop();
+                            }
+                            KeyCode::Enter => {
+                                let (min_v, max_v, fallback) = if is_tempo {
+                                    (MIN_BPM, MAX_BPM, 120.0)
+                                } else {
+                                    (MIN_RATE_MS, MAX_RATE_MS, 250.0)
+                                };
+                                let val = buf
+                                    .trim()
+                                    .parse::<f32>()
+                                    .ok()
+                                    .filter(|v| v.is_finite())
+                                    .map(|v| v.clamp(min_v, max_v))
+                                    .unwrap_or(fallback);
+                                *buf = format_compact_float(val);
+                                ui_state.is_editing_arp_rate = false;
+                                ui_state.apply_arp_change(state_mutex.clone());
+                            }
+                            KeyCode::Esc => {
+                                ui_state.is_editing_arp_rate = false;
+                            }
+                            _ => {}
+                        }
+                    } else if ui_state.is_editing_arp_division {
+                        match key.code {
+                            KeyCode::Up | KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => {
+                                ui_state.arp_division = ui_state.arp_division.step(1);
+                                ui_state.apply_arp_change(state_mutex.clone());
+                            }
+                            KeyCode::Down | KeyCode::Left | KeyCode::Char('-') => {
+                                ui_state.arp_division = ui_state.arp_division.step(-1);
+                                ui_state.apply_arp_change(state_mutex.clone());
+                            }
+                            KeyCode::Enter | KeyCode::Esc => {
+                                ui_state.is_editing_arp_division = false;
+                            }
+                            _ => {}
+                        }
+                    } else if ui_state.is_editing_arp_mode {
+                        match key.code {
+                            KeyCode::Up | KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => {
+                                ui_state.arp_mode = ui_state.arp_mode.step(1);
+                                ui_state.apply_arp_change(state_mutex.clone());
+                            }
+                            KeyCode::Down | KeyCode::Left | KeyCode::Char('-') => {
+                                ui_state.arp_mode = ui_state.arp_mode.step(-1);
+                                ui_state.apply_arp_change(state_mutex.clone());
+                            }
+                            KeyCode::Enter | KeyCode::Esc => {
+                                ui_state.is_editing_arp_mode = false;
+                            }
+                            _ => {}
+                        }
+                    } else if ui_state.is_editing_arp_octave {
+                        match key.code {
+                            KeyCode::Char(c) if c.is_ascii_digit() => {
+                                if ui_state.clear_arp_octave {
+                                    ui_state.arp_octave_input.clear();
+                                    ui_state.clear_arp_octave = false;
+                                }
+                                if ui_state.arp_octave_input.len() < 2 {
+                                    ui_state.arp_octave_input.push(c);
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                ui_state.clear_arp_octave = false;
+                                ui_state.arp_octave_input.pop();
+                            }
+                            KeyCode::Enter => {
+                                let val = ui_state
+                                    .arp_octave_input
+                                    .trim()
+                                    .parse::<u8>()
+                                    .unwrap_or(0)
+                                    .min(MAX_OCTAVES);
+                                ui_state.arp_octave_input = val.to_string();
+                                ui_state.is_editing_arp_octave = false;
+                                ui_state.apply_arp_change(state_mutex.clone());
+                            }
+                            KeyCode::Esc => {
+                                ui_state.is_editing_arp_octave = false;
                             }
                             _ => {}
                         }
@@ -1638,6 +2073,47 @@ pub fn run_tui(
                                         ui_state.is_editing_sweeten_offset_3 = true;
                                         ui_state.clear_sweeten_offset_3 = true;
                                     }
+                                    Focus::ArpToggle => {
+                                        ui_state.arp_enabled = !ui_state.arp_enabled;
+                                        ui_state.apply_arp_change(state_mutex.clone());
+                                        let status = if ui_state.arp_enabled { "ON" } else { "OFF" };
+                                        ui_state.logs.push(format!("Arpeggiate {}.", status));
+                                    }
+                                    Focus::ArpTimingToggle => {
+                                        ui_state.arp_timing_mode = match ui_state.arp_timing_mode {
+                                            ArpTimingMode::Tempo => ArpTimingMode::Ms,
+                                            ArpTimingMode::Ms => ArpTimingMode::Tempo,
+                                        };
+                                        ui_state.apply_arp_change(state_mutex.clone());
+                                    }
+                                    Focus::ArpRateValue => {
+                                        ui_state.is_editing_arp_rate = true;
+                                        ui_state.clear_arp_rate = true;
+                                    }
+                                    Focus::ArpDivision => {
+                                        ui_state.is_editing_arp_division = true;
+                                    }
+                                    Focus::ArpTriplet => {
+                                        ui_state.arp_triplet = !ui_state.arp_triplet;
+                                        ui_state.apply_arp_change(state_mutex.clone());
+                                    }
+                                    Focus::ArpDotted => {
+                                        ui_state.arp_dotted = !ui_state.arp_dotted;
+                                        ui_state.apply_arp_change(state_mutex.clone());
+                                    }
+                                    Focus::ArpMode => {
+                                        ui_state.is_editing_arp_mode = true;
+                                    }
+                                    Focus::ArpOctave => {
+                                        ui_state.is_editing_arp_octave = true;
+                                        ui_state.clear_arp_octave = true;
+                                    }
+                                    Focus::LatchToggle => {
+                                        ui_state.latch_enabled = !ui_state.latch_enabled;
+                                        set_latch_enabled(&mut state_mutex.lock().unwrap(), ui_state.latch_enabled);
+                                        let status = if ui_state.latch_enabled { "ON" } else { "OFF" };
+                                        ui_state.logs.push(format!("Latch {}.", status));
+                                    }
                                     Focus::Channel(i) => { let mut s = state_mutex.lock().unwrap(); if s.is_mpe && i == 0 { ui_state.logs.push("Channel 1 is MPE Master (cannot disable).".to_string()); } else { s.channel_enabled[i] = !s.channel_enabled[i]; } }
                                     Focus::Notepad => { ui_state.is_typing_in_notepad = true; ui_state.logs.push("Entered Notepad. Press Esc to exit. Press Tab to switch files.".to_string()); }
                                     Focus::CommandInput => {
@@ -1670,6 +2146,22 @@ pub fn run_tui(
                                 ui_state.sweeten_odd_limit =
                                     sanitize_odd_limit(ui_state.sweeten_odd_limit.saturating_sub(2).max(MIN_ODD_LIMIT));
                                 ui_state.apply_sweetener_change(state_mutex.clone(), false, false);
+                            }
+                            KeyCode::Char('+') | KeyCode::Char('=') if ui_state.focus == Focus::ArpDivision => {
+                                ui_state.arp_division = ui_state.arp_division.step(1);
+                                ui_state.apply_arp_change(state_mutex.clone());
+                            }
+                            KeyCode::Char('-') if ui_state.focus == Focus::ArpDivision => {
+                                ui_state.arp_division = ui_state.arp_division.step(-1);
+                                ui_state.apply_arp_change(state_mutex.clone());
+                            }
+                            KeyCode::Char('+') | KeyCode::Char('=') if ui_state.focus == Focus::ArpMode => {
+                                ui_state.arp_mode = ui_state.arp_mode.step(1);
+                                ui_state.apply_arp_change(state_mutex.clone());
+                            }
+                            KeyCode::Char('-') if ui_state.focus == Focus::ArpMode => {
+                                ui_state.arp_mode = ui_state.arp_mode.step(-1);
+                                ui_state.apply_arp_change(state_mutex.clone());
                             }
                             KeyCode::Char(c) => { if ui_state.focus == Focus::CommandInput { ui_state.input.push(c); } }
                             KeyCode::Backspace if ui_state.focus == Focus::CommandInput => { ui_state.input.pop(); }
