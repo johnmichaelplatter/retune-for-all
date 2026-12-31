@@ -1,3 +1,4 @@
+mod arp;
 mod midi;
 mod sweetener;
 mod tuning;
@@ -6,13 +7,17 @@ mod ui;
 use midir::{MidiInput, MidiOutput};
 use std::error::Error;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 use crossterm::{execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use ratatui::widgets::{Block, Borders}; // Added for default text area block formatting
 
 use midi::{
-    MidiState, NUM_INPUTS, process_midi_from_input, release_input_voices, send_mpe_configuration,
+    MidiState, NUM_INPUTS, arp_tick, process_midi_from_input, release_input_voices,
+    send_mpe_configuration,
 };
 use ui::{UiState, UiAction, run_tui};
 use tuning::update_tuning;
@@ -24,8 +29,32 @@ fn main() -> Result<(), Box<dyn Error>> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let state = Arc::new(Mutex::new(MidiState::default()));
+    let arp_notify = Arc::new(Condvar::new());
+    let arp_stop = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(Mutex::new(MidiState {
+        arp_notify: Some(arp_notify.clone()),
+        ..MidiState::default()
+    }));
     update_tuning(state.clone(), "1");
+
+    let arp_state = state.clone();
+    let arp_cv = arp_notify.clone();
+    let arp_stop_flag = arp_stop.clone();
+    let arp_handle = thread::spawn(move || {
+        let wait_lock = Mutex::new(());
+        let mut guard = wait_lock.lock().unwrap();
+        while !arp_stop_flag.load(Ordering::Relaxed) {
+            let next_wait = {
+                let mut s = arp_state.lock().unwrap();
+                arp_tick(&mut s, Instant::now())
+            };
+            let sleep_for = next_wait
+                .map(|d| d.min(Duration::from_millis(5)))
+                .unwrap_or(Duration::from_millis(20));
+            let (g, _) = arp_cv.wait_timeout(guard, sleep_for).unwrap();
+            guard = g;
+        }
+    });
 
     // --- PRE-CONFIGURE THE NOTEPAD TEXTAREAS ---
     let mut scl_textarea = ratatui_textarea::TextArea::default();
@@ -136,6 +165,10 @@ let mut ui_state = UiState::default();
             }
         }
     }
+
+    arp_stop.store(true, Ordering::Relaxed);
+    arp_notify.notify_all();
+    let _ = arp_handle.join();
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
