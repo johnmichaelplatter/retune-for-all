@@ -22,7 +22,7 @@ use crate::arp::{
 };
 use crate::midi::{
     MidiState, rebend_active_voices, recompute_sweetening, send_mpe_configuration, set_arp_config,
-    toggle_sweetener_latch,
+    set_latch_enabled, toggle_sweetener_latch,
 };
 use crate::sweetener::{
     CenteringMethod, EdostepInputMode, MAX_ODD_LIMIT, MIN_ODD_LIMIT, SweetenScaling,
@@ -53,6 +53,7 @@ pub enum Focus {
     SweetenInput2, SweetenHorzOffset2, SweetenInput3, SweetenHorzOffset3,
     ArpToggle, ArpTimingToggle, ArpRateValue, ArpDivision, ArpTriplet, ArpDotted,
     ArpMode, ArpOctave,
+    LatchToggle,
     CommandInput, Notepad,
 }
 
@@ -138,6 +139,8 @@ pub struct UiState {
     pub arp_octave_input: String,
     pub is_editing_arp_octave: bool,
     pub clear_arp_octave: bool,
+
+    pub latch_enabled: bool,
 }
 
 impl Default for UiState {
@@ -235,6 +238,8 @@ impl Default for UiState {
             arp_octave_input: "0".to_string(),
             is_editing_arp_octave: false,
             clear_arp_octave: false,
+
+            latch_enabled: false,
         }
     }
 }
@@ -681,6 +686,7 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::ArpDivision => Focus::ArpTriplet,
             Focus::ArpTriplet => Focus::ArpDotted,
             Focus::ArpMode => Focus::ArpOctave,
+            Focus::LatchToggle => Focus::ArpToggle,
             _ => current,
         },
         "Left" => match current {
@@ -708,7 +714,8 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::SweetenLookbackMs => Focus::SweetenInputMode,
             Focus::SweetenHorzOffset2 => Focus::SweetenInput2,
             Focus::SweetenHorzOffset3 => Focus::SweetenInput3,
-            Focus::ArpToggle | Focus::ArpDivision | Focus::ArpMode => Focus::SweetenInput3,
+            Focus::LatchToggle => Focus::SweetenHorzOffset3,
+            Focus::ArpToggle | Focus::ArpDivision | Focus::ArpMode => Focus::LatchToggle,
             Focus::ArpTimingToggle => Focus::ArpToggle,
             Focus::ArpRateValue => Focus::ArpTimingToggle,
             Focus::ArpTriplet => Focus::ArpDivision,
@@ -743,6 +750,7 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
                 if sweeten_locked { Focus::GridRefPitch } else if ui_state.grid_is_ji { Focus::GridModeToggle } else { Focus::GridEdo }
             } else { Focus::GridHoriz },
             Focus::Notepad => Focus::Channel(0),
+            Focus::LatchToggle => Focus::SweetenHorzOffset3,
             Focus::ArpToggle | Focus::ArpTimingToggle | Focus::ArpRateValue => Focus::Notepad,
             Focus::ArpDivision => Focus::ArpToggle,
             Focus::ArpTriplet => Focus::ArpTimingToggle,
@@ -775,6 +783,7 @@ fn move_focus(current: Focus, direction: &str, ui_state: &UiState) -> Focus {
             Focus::SweetenInput2 => Focus::SweetenInput3,
             Focus::SweetenHorzOffset2 => Focus::SweetenHorzOffset3,
             Focus::SweetenInput3 | Focus::SweetenHorzOffset3 => Focus::CommandInput,
+            Focus::LatchToggle => Focus::CommandInput,
             Focus::ArpToggle => if arp_tempo { Focus::ArpDivision } else { Focus::ArpMode },
             Focus::ArpTimingToggle => if arp_tempo { Focus::ArpTriplet } else { Focus::ArpMode },
             Focus::ArpRateValue => if arp_tempo { Focus::ArpDotted } else { Focus::ArpOctave },
@@ -1108,11 +1117,50 @@ fn render_file_panel(f: &mut Frame, ui_state: &UiState, area: Rect) {
         .divider("|");
     f.render_widget(tabs, file_splits[0]);
 
-    let btn_text = " Load .scl/.kbm (Shift+L)  Clear .scl (Shift+C)  Clear .kbm (Shift+K) ";
+    let btn_text = " Load .scl/.kbm (Shift+O)  Clear .scl (Shift+C)  Clear .kbm (Shift+K) ";
     f.render_widget(Paragraph::new(btn_text), file_splits[1]);
 
     if ui_state.active_file_tab == 0 { f.render_widget(&ui_state.scl_textarea, file_splits[2]); } 
     else { f.render_widget(&ui_state.kbm_textarea, file_splits[2]); }
+}
+
+fn render_latch_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiState, area: Rect) {
+    let is_active = ui_state.latch_enabled;
+    let border_color = if is_active { Color::Cyan } else { Color::Green };
+    let toggle_style = if ui_state.focus == Focus::LatchToggle {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    let toggle_str = if is_active { "[ON ]" } else { "[OFF]" };
+    let sust_count = midi_state.latched_sustained_count();
+    let status_line = if is_active {
+        Line::from(Span::styled(
+            format!("Sust: {}", sust_count),
+            Style::default().fg(Color::Cyan),
+        ))
+    } else {
+        Line::from(Span::styled("Shift+L", Style::default().fg(Color::DarkGray)))
+    };
+
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::raw(""),
+            Line::from(vec![
+                Span::raw("Latch: "),
+                Span::styled(toggle_str, toggle_style),
+            ]),
+            Line::raw(""),
+            status_line,
+        ])
+        .block(
+            Block::default()
+                .title(" Latch ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border_color)),
+        ),
+        area,
+    );
 }
 
 fn render_arp_panel(f: &mut Frame, ui_state: &UiState, midi_state: &MidiState, area: Rect) {
@@ -1289,7 +1337,8 @@ pub fn run_tui(
             let bottom_chunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([
-                    Constraint::Percentage(58),
+                    Constraint::Min(20),
+                    Constraint::Length(14),
                     Constraint::Percentage(42),
                 ].as_ref())
                 .split(main_chunks[3]);
@@ -1312,7 +1361,8 @@ pub fn run_tui(
             render_sweetener_panel(f, ui_state, &midi_state, left_chunks[2]);
             render_file_panel(f, ui_state, middle_chunks[1]);
             render_logs_panel(f, ui_state, bottom_chunks[0]);
-            render_arp_panel(f, ui_state, &midi_state, bottom_chunks[1]);
+            render_latch_panel(f, ui_state, &midi_state, bottom_chunks[1]);
+            render_arp_panel(f, ui_state, &midi_state, bottom_chunks[2]);
             render_command_panel(f, ui_state, main_chunks[4]);
 
             // Draw the Menu on top of everything if active
@@ -1388,6 +1438,14 @@ pub fn run_tui(
                                     continue;
                                 }
                                 'L' => {
+                                    ui_state.latch_enabled = !ui_state.latch_enabled;
+                                    set_latch_enabled(&mut state_mutex.lock().unwrap(), ui_state.latch_enabled);
+                                    let status = if ui_state.latch_enabled { "ON" } else { "OFF" };
+                                    ui_state.logs.push(format!("Latch {}.", status));
+                                    ui_state.focus = Focus::LatchToggle;
+                                    continue;
+                                }
+                                'O' => {
                                     disable_raw_mode()?; execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
                                     let scl_path = prompt_input("Enter path to .scl file (or Drag & Drop): ");
                                     let kbm_path = prompt_input("Enter path to .kbm file (or Drag & Drop, press Enter for default): ");
@@ -2049,6 +2107,12 @@ pub fn run_tui(
                                     Focus::ArpOctave => {
                                         ui_state.is_editing_arp_octave = true;
                                         ui_state.clear_arp_octave = true;
+                                    }
+                                    Focus::LatchToggle => {
+                                        ui_state.latch_enabled = !ui_state.latch_enabled;
+                                        set_latch_enabled(&mut state_mutex.lock().unwrap(), ui_state.latch_enabled);
+                                        let status = if ui_state.latch_enabled { "ON" } else { "OFF" };
+                                        ui_state.logs.push(format!("Latch {}.", status));
                                     }
                                     Focus::Channel(i) => { let mut s = state_mutex.lock().unwrap(); if s.is_mpe && i == 0 { ui_state.logs.push("Channel 1 is MPE Master (cannot disable).".to_string()); } else { s.channel_enabled[i] = !s.channel_enabled[i]; } }
                                     Focus::Notepad => { ui_state.is_typing_in_notepad = true; ui_state.logs.push("Entered Notepad. Press Esc to exit. Press Tab to switch files.".to_string()); }

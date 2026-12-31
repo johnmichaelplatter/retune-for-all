@@ -394,7 +394,7 @@ impl ArpRuntime {
                 let idx = cur % n;
                 let trigger = make_trigger(sorted[idx].1, oct);
                 let delta = match self.rng.next_usize(11) {
-                    0 | 1 | 2 | 3 | 4 => -1, // 45.4 %  probability (0 thru 4)
+                    0..=4 => -1, // 45.4 %  probability (0 thru 4)
                     5 => 0,      // 9 % probability
                     _ => 1,      // 45.4 % probability (6 thru 10)
                 };

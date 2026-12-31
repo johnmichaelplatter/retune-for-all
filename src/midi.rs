@@ -52,6 +52,10 @@ pub struct MidiState {
     pub arp_sounding_voices: Vec<ActiveVoice>,
     pub arp_notify: Option<Arc<Condvar>>,
 
+    // Sustain-pedal Latch state
+    pub latch_enabled: bool,
+    pub physically_held: [[bool; 128]; NUM_INPUTS],
+
     // UI flash trackers
     pub input_flash: u8,
     pub output_flash: [u8; 16],
@@ -93,6 +97,8 @@ impl Default for MidiState {
             arp_runtime: ArpRuntime::default(),
             arp_sounding_voices: Vec::new(),
             arp_notify: None,
+            latch_enabled: false,
+            physically_held: [[false; 128]; NUM_INPUTS],
             input_flash: 0,
             output_flash: [0; 16],
             #[cfg(test)]
@@ -115,6 +121,36 @@ impl MidiState {
             self.note_to_edostep[note]
         } else {
             self.extra_note_to_edostep[input_idx - 1][note]
+        }
+    }
+
+    pub fn any_physically_held(&self) -> bool {
+        self.physically_held
+            .iter()
+            .any(|notes| notes.iter().any(|&held| held))
+    }
+
+    /// Count of notes currently held alive only because of Latch (physically released).
+    pub fn latched_sustained_count(&self) -> usize {
+        if !self.latch_enabled {
+            return 0;
+        }
+        if self.arp_config.enabled {
+            self.arp_runtime
+                .held_notes
+                .iter()
+                .filter(|n| !self.physically_held[n.input_idx][n.input_note as usize])
+                .count()
+        } else {
+            let mut count = 0usize;
+            for (input_idx, voices) in self.note_to_channel.iter().enumerate() {
+                for (note, slot) in voices.iter().enumerate() {
+                    if slot.is_some() && !self.physically_held[input_idx][note] {
+                        count += 1;
+                    }
+                }
+            }
+            count
         }
     }
 }
@@ -289,6 +325,91 @@ fn release_all_direct_voices(state: &mut MidiState) {
     }
     for (chan, sent_note) in released {
         send_midi(state, &[0x80 | chan, sent_note, 0]);
+    }
+}
+
+fn release_all_latched_for_new_chord(state: &mut MidiState) {
+    if state.arp_config.enabled {
+        release_arp_sounding_voices(state);
+        state.arp_runtime.clear_all();
+    } else {
+        release_all_direct_voices(state);
+    }
+    if state.sweetener_enabled {
+        state.class_note_ons = [0; EDO];
+        state.last_note_on_time = None;
+        state.last_note_on_edostep = None;
+        if !state.sweetener_latched {
+            state.current_class_cents = [0.0; EDO];
+            state.last_sweeten_summary = "Ready (41-EDO)".to_string();
+        }
+    }
+}
+
+/// Enable or disable the global sustain-pedal Latch mode.
+/// Turning Latch OFF ends all notes that have already been physically released.
+pub fn set_latch_enabled(state: &mut MidiState, enabled: bool) {
+    if state.latch_enabled == enabled {
+        return;
+    }
+    state.latch_enabled = enabled;
+    if enabled {
+        return;
+    }
+
+    let mut released_any = false;
+    if state.arp_config.enabled {
+        let mut kept = Vec::with_capacity(state.arp_runtime.held_notes.len());
+        for note in state.arp_runtime.held_notes.drain(..) {
+            if state.physically_held[note.input_idx][note.input_note as usize] {
+                kept.push(note);
+            } else {
+                released_any = true;
+                if state.sweetener_enabled
+                    && let Some(step) = note.edostep
+                {
+                    let class = step.rem_euclid(EDO as i16) as usize;
+                    state.class_note_ons[class] = state.class_note_ons[class].saturating_sub(1);
+                }
+            }
+        }
+        state.arp_runtime.held_notes = kept;
+        if released_any {
+            state.arp_runtime.mark_chord_changed();
+            if state.arp_runtime.held_notes.is_empty() {
+                release_arp_sounding_voices(state);
+                state.arp_runtime.clear_all();
+            }
+            notify_arp(state);
+        }
+    } else {
+        let mut released = Vec::new();
+        for (input_idx, voices) in state.note_to_channel.iter_mut().enumerate() {
+            for (note, slot) in voices.iter_mut().enumerate() {
+                if !state.physically_held[input_idx][note]
+                    && let Some(voice) = slot.take()
+                {
+                    released_any = true;
+                    state.channel_busy[voice.chan as usize] = false;
+                    if state.sweetener_enabled
+                        && let Some(step) = voice.edostep
+                    {
+                        let class = step.rem_euclid(EDO as i16) as usize;
+                        state.class_note_ons[class] =
+                            state.class_note_ons[class].saturating_sub(1);
+                    }
+                    released.push((voice.chan, voice.sent_note));
+                }
+            }
+        }
+        for (chan, sent_note) in released {
+            send_midi(state, &[0x80 | chan, sent_note, 0]);
+        }
+    }
+
+    if released_any && state.sweetener_enabled && !state.sweetener_latched {
+        recompute_sweetening(state);
+        rebend_active_voices(state);
     }
 }
 
@@ -467,6 +588,8 @@ pub fn release_input_voices(input_idx: usize, state: &mut MidiState) {
         return;
     }
 
+    state.physically_held[input_idx] = [false; 128];
+
     let mut removed_any_arp = false;
     if state.arp_config.enabled {
         let mut kept = Vec::with_capacity(state.arp_runtime.held_notes.len());
@@ -548,8 +671,15 @@ fn allocate_channel(state: &MidiState, is_mpe: bool) -> Option<u8> {
 fn handle_note_on(input_idx: usize, message: &[u8], state: &mut MidiState, is_mpe: bool) {
     let input_note = (message[1] & 0x7F) as usize;
 
+    // In Latch mode, once every key has been released, the next Note On ends all prior latched notes.
+    // (Skip clearing if the target note has zero frequency so invalid notes don't cut the held chord.)
+    let target_hz = state.tuning_for_input(input_idx, input_note);
+    if target_hz > 0.0 && state.latch_enabled && !state.any_physically_held() {
+        release_all_latched_for_new_chord(state);
+    }
+    state.physically_held[input_idx][input_note] = true;
+
     if state.arp_config.enabled {
-        let target_hz = state.tuning_for_input(input_idx, input_note);
         if target_hz <= 0.0 {
             return;
         }
@@ -652,6 +782,11 @@ fn handle_note_on(input_idx: usize, message: &[u8], state: &mut MidiState, is_mp
 fn handle_note_off(input_idx: usize, message: &[u8], state: &mut MidiState) {
     let msg_type = message[0] & 0xF0;
     let input_note = (message[1] & 0x7F) as usize;
+
+    state.physically_held[input_idx][input_note] = false;
+    if state.latch_enabled {
+        return;
+    }
 
     if state.arp_config.enabled {
         let Some(pos) = state
@@ -1055,5 +1190,107 @@ mod tests {
         assert!(state.arp_sounding_voices.is_empty());
         assert!(state.arp_runtime.held_notes.is_empty());
         assert_eq!(state.current_class_cents, [0.0; EDO]);
+    }
+
+    #[test]
+    fn latch_holds_released_notes_adds_while_held_replaces_after_release_and_clears_on_exit() {
+        let mut state = setup_41edo_state(true);
+        set_latch_enabled(&mut state, true);
+
+        // Press C(69) and E(82), release C while E is still physically held, then press G(93)
+        process_midi(&[0x90, 69, 100], &mut state);
+        process_midi(&[0x90, 82, 100], &mut state);
+        state.test_out_log.clear();
+        process_midi(&[0x80, 69, 0], &mut state);
+        // No NoteOff sent and Sweetkeys still sees both classes active
+        assert!(state.test_out_log.iter().all(|m| (m[0] & 0xF0) != 0x80));
+        assert!(state.note_to_channel[0][69].is_some());
+        assert_eq!(state.class_note_ons[0], 1);
+        assert_eq!(state.class_note_ons[13], 1);
+
+        // Because E(82) is still physically held, pressing G(93) ADDS to the latched chord
+        process_midi(&[0x90, 93, 100], &mut state);
+        assert!(state.note_to_channel[0][69].is_some());
+        assert!(state.note_to_channel[0][82].is_some());
+        assert!(state.note_to_channel[0][93].is_some());
+        assert_eq!(state.class_note_ons[24], 1);
+
+        // Release remaining keys -> all 3 remain latched, 0 physically held
+        process_midi(&[0x80, 82, 0], &mut state);
+        process_midi(&[0x80, 93, 0], &mut state);
+        assert!(!state.any_physically_held());
+        assert_eq!(state.latched_sustained_count(), 3);
+
+        // Next NoteOn (note 76) ends all 3 prior latched notes and starts fresh with note 76
+        state.test_out_log.clear();
+        process_midi(&[0x90, 76, 100], &mut state);
+        let note_offs = state
+            .test_out_log
+            .iter()
+            .filter(|m| (m[0] & 0xF0) == 0x80)
+            .count();
+        assert_eq!(note_offs, 3);
+        assert!(state.note_to_channel[0][69].is_none());
+        assert!(state.note_to_channel[0][82].is_none());
+        assert!(state.note_to_channel[0][93].is_none());
+        assert!(state.note_to_channel[0][76].is_some());
+
+        // Release note 76 (stays latched), then exit Latch -> note 76 ends immediately
+        process_midi(&[0x80, 76, 0], &mut state);
+        assert_eq!(state.latched_sustained_count(), 1);
+        state.test_out_log.clear();
+        set_latch_enabled(&mut state, false);
+        assert!(state.note_to_channel[0][76].is_none());
+        assert_eq!(state.class_note_ons[7], 0);
+        assert_eq!(
+            state
+                .test_out_log
+                .iter()
+                .filter(|m| (m[0] & 0xF0) == 0x80)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn latch_keeps_arp_and_sweetkeys_alive_after_release() {
+        use crate::arp::{ArpMode, ArpTimingMode};
+
+        let mut state = setup_41edo_state(true);
+        set_arp_config(
+            &mut state,
+            ArpConfig {
+                enabled: true,
+                timing_mode: ArpTimingMode::Ms,
+                rate_ms: 100.0,
+                mode: ArpMode::Up,
+                ..ArpConfig::default()
+            },
+        );
+        set_latch_enabled(&mut state, true);
+
+        // Press and release 4:5:6:7 chord
+        for n in [69u8, 82, 93, 102] {
+            process_midi(&[0x90, n, 100], &mut state);
+        }
+        for n in [69u8, 82, 93, 102] {
+            process_midi(&[0x80, n, 0], &mut state);
+        }
+        assert_eq!(state.arp_runtime.held_notes.len(), 4);
+        assert_eq!(state.latched_sustained_count(), 4);
+        assert!(state.last_sweeten_summary.starts_with("Pure Dyadic"));
+
+        // Pressing a new note after all released replaces the latched arp chord
+        process_midi(&[0x90, 76, 100], &mut state);
+        assert_eq!(state.arp_runtime.held_notes.len(), 1);
+        assert_eq!(state.arp_runtime.held_notes[0].input_note, 76);
+
+        // Exiting latch while note 76 is still physically held keeps note 76 playing;
+        // releasing it afterward stops it.
+        set_latch_enabled(&mut state, false);
+        assert_eq!(state.arp_runtime.held_notes.len(), 1);
+        process_midi(&[0x80, 76, 0], &mut state);
+        assert!(state.arp_runtime.held_notes.is_empty());
+        assert!(state.arp_sounding_voices.is_empty());
     }
 }

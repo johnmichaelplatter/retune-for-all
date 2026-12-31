@@ -78,7 +78,7 @@ _Note: This mapping currently assumes MIDI note 0 is at the top left of the grid
 
 ### 3. File Import & Live Notepad
 ![alt text](images/image-6.png)
-* **Hotkeys:** `f`,`Enter` to enter typing mode inside the scratchpad, and `Tab` to switch between the SCL and KBM notepads. Press `Shift + L` to quickly load external files (you may drag and drop files into the terminal screen or paste the full path to the file)
+* **Hotkeys:** `f`,`Enter` to enter typing mode inside the scratchpad, and `Tab` to switch between the SCL and KBM notepads. Press `Shift + O` to quickly load external files (you may drag and drop files into the terminal screen or paste the full path to the file)
 * **Format Standards:** Fully supports the official format architectures of the [Scala Scale (.scl) Specification](https://www.huygens-fokker.org/scala/scl_format.html) and [Keyboard Mapping (.kbm) Specification](https://www.huygens-fokker.org/scala/help.htm#mappings).
     * Note that one additional convenience interval style can be used beyond scl standards: `n` steps of `m` EDO can be written `n\m`
 * **On-The-Fly Editing:** You can write or edit Scala text fields natively in the File panel. Pressing `Enter` on a row instantly updates the scale structure and retunes active hardware channels. Press `Esc` to safely exit the editor.
@@ -101,6 +101,13 @@ An algorithm invented by Kite Giedraitis, **Sweetkeys** dynamically re-bends all
 
 ---
 
+## Performance Tools (Latch & Arpeggiator)
+
+* **Latch (`Shift + L`):** Acts as a smart sustain pedal in the bottom panel between **Logs** and **Arp**. Released notes remain active (no MIDI Note Offs sent; Sweetkeys and Arp continue treating them as held). Playing a new note while another key is still physically depressed adds to the latched set; once all keys are released, the next Note On ends the prior latched notes and starts fresh. Toggle `Shift + L` (or press `Enter` on `Latch`) to turn Latch off and release all sustained notes.
+* **Arpeggiator (`Shift + A`):** Located below the **File** panel with **Tempo** (BPM, `Whole`–`32nd`, **Triplet**, **Dotted**) or **Ms** (millisecond) timing modes, 9 pitch-ordered patterns (`Up`, `Down`, `UpDown`, `DownUp`, `PlayOrder`, `Random`, `Walk`, `RandomOnce`, `ChordRep`), and an **Oct** repeat count to increase the octave range of the arpeggiation (`0`–`8`).
+
+---
+
 ## Saving & Loading Presets
 
 Your configurations are written directly into a human-readable local configuration file (`presets.yml`) for easy editing.
@@ -116,6 +123,9 @@ This project is open-source and licensed under the terms of the **MIT License**.
 
 ## Changelog
 
+### v0.2.3
+- Added Latch and Arp tools
+- Changed scl/kbm file loading key mapping to `Shift + O` (`Shift + L` now toggles Latch) 
 ### v0.2.0 
 - added Sweetkeys tuning mode, an adaptive 41 EDO to JI retuning algorithm invented by Kite G
   - added option for 3 simultaneous grid inputs
